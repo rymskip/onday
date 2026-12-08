@@ -36,8 +36,13 @@ jobs:
           firefox="$(command -v firefox)"
           echo "ONDAY_CHROMIUM_EXECUTABLE=$chrome" >> "$GITHUB_ENV"
           echo "ONDAY_FIREFOX_EXECUTABLE=$firefox" >> "$GITHUB_ENV"
-      # The hidden-window tests open a headed browser, which needs a display.
-      - run: xvfb-run -a cargo test -p onday --test browser -- --ignored
+      # The hidden-window tests open a headed browser and minimize it, which
+      # needs a display and a window manager to iconify the window.
+      - name: Install a window manager
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fluxbox
+      - run: >-
+          xvfb-run -a -s "-screen 0 1920x1080x24"
+          sh -c 'fluxbox & exec cargo test -p onday --test browser -- --ignored'
 
   publish:
     name: publish to crates.io
