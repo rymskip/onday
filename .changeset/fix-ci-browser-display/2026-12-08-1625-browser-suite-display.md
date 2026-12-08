@@ -22,4 +22,4 @@ The browser step runs under `xvfb-run -a`, which starts a virtual display for th
 
 ## Verified
 
-The failing run is the CI run on 7e9768e, whose browser suite reported 7 passed and 3 failed with the launch error above. The fix is verified by the CI run on this branch's merge.
+The failing run is the CI run on 7e9768e, whose browser suite reported 7 passed and 3 failed with the launch error above. The CI run on 97a9a5e launched every browser under the virtual display, and the same three tests then failed to minimize the window (7 passed, 3 failed), fixed by f82bee5.
