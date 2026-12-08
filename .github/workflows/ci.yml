@@ -36,7 +36,8 @@ jobs:
           firefox="$(command -v firefox)"
           echo "ONDAY_CHROMIUM_EXECUTABLE=$chrome" >> "$GITHUB_ENV"
           echo "ONDAY_FIREFOX_EXECUTABLE=$firefox" >> "$GITHUB_ENV"
-      - run: cargo test -p onday --test browser -- --ignored
+      # The hidden-window tests open a headed browser, which needs a display.
+      - run: xvfb-run -a cargo test -p onday --test browser -- --ignored
 
   publish:
     name: publish to crates.io
