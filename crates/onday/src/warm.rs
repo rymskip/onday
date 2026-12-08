@@ -3,6 +3,7 @@
 //! a caller-supplied JS predicate rather than the `load` event, so sessions can
 //! use the `none` page-load strategy.
 
+use crate::navigation::NavigationInterrupted;
 use crate::{Page, WaitUntil};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -79,14 +80,13 @@ where
             .evaluate::<bool>("() => { window.__warmPending = true; return true; }")
             .await
             .is_ok();
-        let before = page.navigations_started();
         match page.goto(url, WaitUntil::Commit).await {
             Ok(_) => break stamped,
             // The outgoing document can start a navigation of its own, such as a
             // sign-in redirect, which aborts this one: navigate again. Any other
             // failure, a refused connection say, is the route's.
             Err(error)
-                if page.navigations_started() > before.saturating_add(1)
+                if error.downcast_ref::<NavigationInterrupted>().is_some()
                     && attempts < NAVIGATE_ATTEMPTS
                     && route_start.elapsed() < budget =>
             {

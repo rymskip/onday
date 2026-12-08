@@ -35,6 +35,7 @@ pub mod webauthn;
 
 mod frame;
 mod mapper;
+mod navigation;
 mod proto;
 mod snapshot;
 mod typing;

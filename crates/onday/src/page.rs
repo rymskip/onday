@@ -29,6 +29,7 @@ use crate::js;
 use crate::keys::{Chord, key_value, parse_chord};
 use crate::launch::Protocol;
 use crate::locator::Locator;
+use crate::navigation::NavigationWatch;
 use crate::poll::{Backoff, poll_until};
 use crate::proto::{
     CallFunction, CallResult, CaptureScreenshot, CdpMethod, GetCdpSession, KeyAction, LocalValue,
@@ -500,12 +501,6 @@ impl Page {
 
     // ── navigation ─────────────────────────────────────────────────────────
 
-    /// Top-level navigations the browser has reported starting in this page,
-    /// so a caller can tell that one began while its own was in flight.
-    pub(crate) fn navigations_started(&self) -> u64 {
-        self.inner.events.navigation.borrow().started
-    }
-
     /// Navigate to `url` (relative URLs resolve against the context's `base_url`).
     pub async fn goto(&self, url: &str, wait: WaitUntil) -> Result<()> {
         let url = match (&self.context.options.base_url, url.contains("://")) {
@@ -527,9 +522,11 @@ impl Page {
             PageTarget::Bidi(context) => {
                 let wanted = load_phase(wait, ready.is_some());
                 let since = self.inner.events.navigation.borrow().started;
+                let bidi = self.bidi_handle()?;
+                let mut watch = NavigationWatch::new(bidi, context);
                 // Navigate's own wait tracks only the navigation it started, which a
                 // script redirect replaces; the settle below follows the replacement.
-                self.bidi_handle()?
+                let sent = bidi
                     .send_within(
                         Navigate {
                             context: context.clone(),
@@ -538,6 +535,22 @@ impl Page {
                         },
                         self.default_timeout(),
                     )
+                    .await;
+                let reply = match sent {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        let error = match watch.interruption(&url) {
+                            Some(interrupted) => error.context(interrupted),
+                            None => error,
+                        };
+                        return Err(error).with_context(|| format!("navigate to {url}"));
+                    }
+                };
+                let ours = reply
+                    .navigation
+                    .with_context(|| format!("the browser named no navigation for {url}"))?;
+                watch
+                    .committed(&ours, self.default_timeout())
                     .await
                     .with_context(|| format!("navigate to {url}"))?;
                 if let Some(wanted) = wanted {
