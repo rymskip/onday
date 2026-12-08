@@ -52,7 +52,10 @@ pub struct ElementInfo {
     pub tag: String,
     pub text: String,
     pub value: Option<String>,
+    /// `None` when the element, or the control its label names, is no checkbox
+    /// or radio.
     pub checked: Option<bool>,
+    pub radio: bool,
     pub visible: bool,
     pub enabled: bool,
     pub editable: bool,
@@ -1015,23 +1018,33 @@ impl Locator {
         self.set_checked(false).await
     }
 
+    /// Click the element unless it is already in the `checked` state, then
+    /// require that it is, as Playwright's `setChecked` does.
     pub async fn set_checked(&self, checked: bool) -> Result<()> {
-        if self.info().await?.checked == Some(checked) {
+        let info = self.info().await?;
+        if self.checked_of(&info)? == checked {
             return Ok(());
         }
-        self.click().await?;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if self.info().await?.checked == Some(checked) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if !checked && info.radio {
+            bail!(
+                "Cannot uncheck radio button. Radio buttons can only be unchecked by selecting another radio button in the same group."
+            );
         }
-        bail!(
-            "clicking {} did not make it {}",
-            self.selector,
-            if checked { "checked" } else { "unchecked" }
-        )
+        self.click().await?;
+        // Read once, as Playwright does: a checkbox that changes only after a
+        // round trip is clicked and then asserted with `to_be_checked`.
+        if self.checked_of(&self.info().await?)? != checked {
+            bail!(
+                "Clicking the checkbox did not change its state: {}",
+                self.selector
+            );
+        }
+        Ok(())
+    }
+
+    fn checked_of(&self, info: &ElementInfo) -> Result<bool> {
+        info.checked
+            .with_context(|| format!("Not a checkbox or radio button: {}", self.selector))
     }
 
     /// Select `<option>`s by value or label; returns the selected values.
@@ -1345,7 +1358,7 @@ impl Locator {
     }
 
     pub async fn is_checked(&self) -> Result<bool> {
-        Ok(self.info().await?.checked.unwrap_or(false))
+        self.checked_of(&self.info().await?)
     }
 
     pub async fn inner_text(&self) -> Result<String> {

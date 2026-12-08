@@ -214,14 +214,38 @@
         return '';
     }
 
+    const CHECKED_ROLES = ['checkbox', 'menuitemcheckbox', 'option', 'radio', 'switch', 'menuitemradio', 'treeitem'];
+
+    // Playwright's getChecked: a native checkbox or radio reads its own state,
+    // anything else aria-checked on a role that can be checked, and every other
+    // element is not a checkbox at all.
+    function getChecked(el, allowMixed) {
+        if (allowMixed && el.tagName === 'INPUT' && el.indeterminate) return 'mixed';
+        if (el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(el.type)) return el.checked;
+        if (CHECKED_ROLES.includes(getRole(el) || '')) {
+            const checked = (el.getAttribute('aria-checked') || '').toLowerCase();
+            if (checked === 'true') return true;
+            if (allowMixed && checked === 'mixed') return 'mixed';
+            return false;
+        }
+        return 'error';
+    }
+
     function checkedState(el, role) {
-        if (!['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role)) return null;
-        const aria = el.getAttribute('aria-checked');
-        if (aria === 'mixed') return 'mixed';
-        if (aria === 'true') return true;
-        if (aria === 'false') return false;
-        if (el.tagName === 'INPUT') return el.indeterminate ? 'mixed' : el.checked;
-        return false;
+        if (!CHECKED_ROLES.includes(role)) return null;
+        const checked = getChecked(el, true);
+        return checked === 'error' ? false : checked;
+    }
+
+    // What a locator's checked queries read: a label stands for its control, a
+    // mixed state is unchecked, and null means no checkbox or radio.
+    function checkedTarget(el) {
+        const target = retarget(el, 'follow-label');
+        const checked = target ? getChecked(target, false) : 'error';
+        return {
+            checked: checked === 'error' ? null : checked,
+            radio: !!target && target.tagName === 'INPUT' && target.type === 'radio',
+        };
     }
 
     function isDisabled(el) {
@@ -1298,7 +1322,8 @@
             tag: el.tagName.toLowerCase(),
             text: normalize(elementText(el) || ''),
             value: 'value' in el && typeof el.value === 'string' ? el.value : null,
-            checked: typeof el.checked === 'boolean' ? el.checked : null,
+            checked: checkedTarget(el).checked,
+            radio: checkedTarget(el).radio,
             visible: isVisible(el),
             enabled: !isDisabled(el),
             editable: !isDisabled(el) && !el.readOnly && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable),

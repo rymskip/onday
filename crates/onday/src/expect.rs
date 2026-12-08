@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::locator::Locator;
 use crate::page::Page;
@@ -29,7 +29,22 @@ pub fn expect_page(page: &Page) -> PageAssertions {
     }
 }
 
-async fn eventually<F, Fut>(
+/// What one probe of an assertion saw.
+enum Observation {
+    /// Whether the condition held, and what was found.
+    Seen(bool, String),
+    /// The condition cannot apply to the element at all, such as checked on an
+    /// element that is no checkbox: the assertion fails at once, negated or not.
+    Refused(anyhow::Error),
+}
+
+impl From<(bool, String)> for Observation {
+    fn from((held, observed): (bool, String)) -> Self {
+        Self::Seen(held, observed)
+    }
+}
+
+async fn eventually<F, Fut, Seen>(
     timeout: Duration,
     negate: bool,
     what: String,
@@ -37,12 +52,16 @@ async fn eventually<F, Fut>(
 ) -> Result<()>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = (bool, String)>,
+    Fut: Future<Output = Seen>,
+    Seen: Into<Observation>,
 {
     let start = Instant::now();
     let mut gap = Backoff::FAST.start;
     loop {
-        let (held, observed) = probe().await;
+        let (held, observed) = match probe().await.into() {
+            Observation::Seen(held, observed) => (held, observed),
+            Observation::Refused(error) => return Err(error.context(format!("expected {what}"))),
+        };
         if held != negate {
             return Ok(());
         }
@@ -189,9 +208,31 @@ impl LocatorAssertions {
         self.flag("to be disabled", |info| !info.enabled).await
     }
 
+    /// A mixed state counts as unchecked, and an element that is no checkbox or
+    /// radio fails the assertion, as in Playwright.
     pub async fn to_be_checked(&self) -> Result<()> {
-        self.flag("to be checked", |info| info.checked == Some(true))
-            .await
+        let locator = self.locator.clone();
+        eventually(
+            self.timeout,
+            self.negate,
+            self.what("to be checked"),
+            || {
+                let locator = locator.clone();
+                async move {
+                    match locator.info().await {
+                        Ok(info) => match info.checked {
+                            Some(checked) => Observation::Seen(checked, info.description),
+                            None => Observation::Refused(anyhow!(
+                                "Not a checkbox or radio button: {}",
+                                locator.selector()
+                            )),
+                        },
+                        Err(error) => Observation::Seen(false, format!("{error:#}")),
+                    }
+                }
+            },
+        )
+        .await
     }
 
     async fn flag(
