@@ -7,6 +7,9 @@ use crate::{Page, WaitUntil};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
+/// Navigations one warm tries before giving up on a route.
+const NAVIGATE_ATTEMPTS: u32 = 3;
+
 /// Progress while warming one route, so callers own their log formatting.
 pub enum WarmEvent {
     /// Navigation committed; time spent in `goto`.
@@ -68,15 +71,37 @@ where
     F: FnMut(WarmEvent),
 {
     let route_start = Instant::now();
-    // Stamp the outgoing document so a poll cannot read its readiness after
-    // `goto` returns early. Fails harmlessly when there is no document yet.
-    let stamped = page
-        .evaluate::<bool>("() => { window.__warmPending = true; return true; }")
-        .await
-        .is_ok();
-    page.goto(url, WaitUntil::Commit)
-        .await
-        .with_context(|| format!("warm navigate failed for {url}"))?;
+    let mut attempts: u32 = 1;
+    let stamped = loop {
+        // Stamp the outgoing document so a poll cannot read its readiness after
+        // `goto` returns early. Fails harmlessly when there is no document yet.
+        let stamped = page
+            .evaluate::<bool>("() => { window.__warmPending = true; return true; }")
+            .await
+            .is_ok();
+        let before = page.navigations_started();
+        match page.goto(url, WaitUntil::Commit).await {
+            Ok(_) => break stamped,
+            // The outgoing document can start a navigation of its own, such as a
+            // sign-in redirect, which aborts this one: navigate again. Any other
+            // failure, a refused connection say, is the route's.
+            Err(error)
+                if page.navigations_started() > before.saturating_add(1)
+                    && attempts < NAVIGATE_ATTEMPTS
+                    && route_start.elapsed() < budget =>
+            {
+                tracing::debug!(
+                    "warm navigate to {url} was interrupted, navigating again: {error:#}"
+                );
+                attempts = attempts.saturating_add(1);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("warm navigate failed for {url} after {attempts} attempt(s)")
+                });
+            }
+        }
+    };
     on_event(WarmEvent::Navigated(route_start.elapsed()));
 
     let guarded = if stamped {

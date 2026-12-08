@@ -500,6 +500,12 @@ impl Page {
 
     // ── navigation ─────────────────────────────────────────────────────────
 
+    /// Top-level navigations the browser has reported starting in this page,
+    /// so a caller can tell that one began while its own was in flight.
+    pub(crate) fn navigations_started(&self) -> u64 {
+        self.inner.events.navigation.borrow().started
+    }
+
     /// Navigate to `url` (relative URLs resolve against the context's `base_url`).
     pub async fn goto(&self, url: &str, wait: WaitUntil) -> Result<()> {
         let url = match (&self.context.options.base_url, url.contains("://")) {

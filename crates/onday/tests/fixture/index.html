@@ -26,6 +26,12 @@
     <button data-testid="dup">Duplicate</button>
     <label>Email <input id="email" type="email" placeholder="you@example.com"></label>
     <label><input id="agree" type="checkbox"> I agree</label>
+    <button id="consent" type="button" role="checkbox" aria-checked="false" aria-label="Consent" onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true'))"></button>
+    <input id="contradicted" type="checkbox" aria-checked="true" aria-label="Contradicted">
+    <label id="newsletter-label"><input id="newsletter" type="checkbox"> Newsletter</label>
+    <div role="listbox" aria-label="Sizes"><div id="size-small" role="option" aria-checked="true">Small</div></div>
+    <label><input id="plan-a" type="radio" name="plan" checked> Plan A</label>
+    <div id="plain">Plain</div>
     <select id="flavor" aria-label="Flavor">
       <option value="">Pick one</option>
       <option value="van">Vanilla</option>

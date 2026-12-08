@@ -87,7 +87,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
             }
             // The restarting frame carries how many restarts are left in its query.
             let page = path.split('?').next().unwrap_or("/");
-            if page == "/api/slow" {
+            if page == "/api/slow" || page == "/slow-page" {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
             let (status, kind, body) = match page {
@@ -111,7 +111,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                     "text/html; charset=utf-8",
                     RESTART_FRAME.to_string(),
                 ),
-                "/second" => ("200 OK", "text/html; charset=utf-8", SECOND.to_string()),
+                "/second" | "/slow-page" => ("200 OK", "text/html; charset=utf-8", SECOND.to_string()),
                 "/frame" => ("200 OK", "text/html; charset=utf-8", FRAME.to_string()),
                 "/shot" => ("200 OK", "text/html; charset=utf-8", SHOT.to_string()),
                 "/tall" => ("200 OK", "text/html; charset=utf-8", TALL.to_string()),
@@ -247,6 +247,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let page = context.page().await?;
     page.set_default_timeout(Duration::from_secs(10));
     redirects(&page, base).await?;
+    warming(&page, base, bidi).await?;
     page.goto(base, WaitUntil::Load).await?;
     expect_page(&page).to_have_title("Onday fixture").await?;
     ensure!(
@@ -332,6 +333,50 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         .await?;
     page.locator("#agree").check().await?;
     expect(&page.locator("#agree")).to_be_checked().await?;
+    let consent = page.get_by_role("checkbox", Some("Consent"));
+    ensure!(!consent.is_checked().await?, "consent starts checked");
+    consent.check().await?;
+    expect(&consent).to_be_checked().await?;
+    ensure!(
+        consent.is_checked().await?,
+        "consent reads unchecked after check()"
+    );
+    consent.uncheck().await?;
+    expect(&consent).negated().to_be_checked().await?;
+    // A native checkbox reads its own state over aria-checked, as in Playwright.
+    ensure!(
+        !page.locator("#contradicted").is_checked().await?,
+        "a native checkbox read its aria-checked"
+    );
+    // A label stands for the control it names.
+    page.locator("#newsletter-label").check().await?;
+    expect(&page.locator("#newsletter")).to_be_checked().await?;
+    expect(&page.locator("#size-small")).to_be_checked().await?;
+    let refusal = page
+        .locator("#plan-a")
+        .uncheck()
+        .await
+        .err()
+        .context("unchecking a radio button succeeded")?;
+    ensure!(
+        format!("{refusal:#}").contains("Cannot uncheck radio button"),
+        "unchecking a radio failed with {refusal:#}"
+    );
+    let plain = page.locator("#plain");
+    for (action, failure) in [
+        ("is_checked", plain.is_checked().await.err()),
+        ("check", plain.check().await.err()),
+        (
+            "not to_be_checked",
+            expect(&plain).negated().to_be_checked().await.err(),
+        ),
+    ] {
+        let failure = failure.with_context(|| format!("{action} on a plain element succeeded"))?;
+        ensure!(
+            format!("{failure:#}").contains("Not a checkbox or radio button"),
+            "{action} on a plain element failed with {failure:#}"
+        );
+    }
     let chosen = page
         .get_by_label("Flavor")
         .select_option(&["Chocolate"])
@@ -725,6 +770,59 @@ async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> 
 }
 
 /// `goto` settles on wherever a redirect lands, not on the URL it was given.
+async fn warming(page: &Page, base: &str, bidi: bool) -> Result<()> {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind a port to close")?
+        .local_addr()
+        .context("closed port address")?;
+    let refused = onday::warm::warm_route(
+        page,
+        &format!("http://{closed}/"),
+        "return true;",
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        |_| {},
+    )
+    .await
+    .err()
+    .context("warming a refused address succeeded")?;
+    ensure!(
+        format!("{refused:#}").contains("after 1 attempt(s)"),
+        "warming a refused address failed with {refused:#}"
+    );
+    // Classic reports no navigation events, so it cannot tell an interruption.
+    if !bidi {
+        return Ok(());
+    }
+    // The page being left starts a navigation of its own while the warm's is in
+    // flight, which aborts the warm's: it navigates again.
+    page.goto(&format!("{base}/second"), WaitUntil::Load)
+        .await?;
+    page.evaluate::<bool>(
+        "(() => { setTimeout(() => location.assign('/second?left'), 300); return true; })()",
+    )
+    .await?;
+    step(
+        "warming past an interrupting navigation",
+        onday::warm::warm_route(
+            page,
+            &format!("{base}/slow-page"),
+            "return true;",
+            Duration::from_secs(20),
+            Duration::from_secs(10),
+            |_| {},
+        ),
+    )
+    .await?;
+    let landed = page.url().await?;
+    ensure!(
+        landed.ends_with("/slow-page"),
+        "the interrupted warm landed on {landed}"
+    );
+    Ok(())
+}
+
 async fn redirects(page: &Page, base: &str) -> Result<()> {
     for path in ["/redirect", "/redirect-remote", "/script-redirect"] {
         let started = std::time::Instant::now();
