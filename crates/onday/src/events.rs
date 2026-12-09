@@ -42,6 +42,11 @@ pub struct ConsoleMessage {
     /// caller is often further down.
     #[serde(default)]
     pub stack: Vec<String>,
+    /// Logged by a document the page had already begun to navigate away from.
+    /// Firefox cancels such a document's requests and still runs the handlers
+    /// that report them; nobody sees that document again.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 /// An HTTP header.
@@ -210,6 +215,7 @@ impl PageEvents {
         timestamp: u64,
         stack: Vec<String>,
     ) {
+        let leaving = self.navigation.borrow().phase == LoadPhase::Started;
         let message = {
             let mut history = self.lock_history();
             history.next_console = history.next_console.saturating_add(1);
@@ -220,6 +226,7 @@ impl PageEvents {
                 timestamp,
                 location: stack.first().cloned(),
                 stack,
+                leaving,
             };
             history.console.push_back(message.clone());
             if history.console.len() > CONSOLE_CAP {
@@ -441,17 +448,20 @@ impl EventHub {
             created_tx: broadcast::channel(64).0,
         });
         let mut tasks = Vec::new();
-        // One ordered stream, so a replaced navigation's failure cannot overtake its successor's start.
+        // One ordered stream, so a replaced navigation's failure cannot overtake its
+        // successor's start, and a message the page logs is read against the
+        // navigation it was logged during.
         tasks.push(spawn_raw_stream(
             &hub,
             bidi.subscribe_raw(),
             |hub, event| {
-                hub.on_navigation(event);
+                hub.on_document(event);
             },
         ));
         bidi.session()
             .subscribe_many(
                 [
+                    LogEntryEvent::METHOD,
                     NavigationStartedEvent::METHOD,
                     NavigationCommitted::METHOD,
                     FragmentNavigated::METHOD,
@@ -462,16 +472,11 @@ impl EventHub {
                 .map(String::from),
             )
             .await
-            .context("subscribe browsingContext navigation events")?;
+            .context("subscribe log and browsingContext navigation events")?;
         if let Err(error) = bidi.session().subscribe(NavigationAborted::METHOD).await {
             // Firefox has no such event; it reports a replaced navigation as navigationFailed.
             tracing::debug!("the browser has no {}: {error}", NavigationAborted::METHOD);
         }
-        tasks.push(spawn_stream::<LogEntryEvent>(
-            &hub,
-            bidi.subscribe().await.context("subscribe log.entryAdded")?,
-            |hub, event| hub.on_log(event),
-        ));
         // One ordered stream, so a response cannot be handled before the request it answers.
         tasks.push(spawn_raw_stream(
             &hub,
@@ -690,9 +695,16 @@ impl EventHub {
         }
     }
 
-    fn on_navigation(self: &Arc<Self>, event: RawEvent) {
+    fn on_document(self: &Arc<Self>, event: RawEvent) {
         let method = event.method.as_str();
         let decoded = match method {
+            LogEntryEvent::METHOD => {
+                match decode::<LogEntryEvent>(event.params) {
+                    Ok(entry) => self.on_log(entry),
+                    Err(error) => tracing::warn!("undecodable {method} event: {error}"),
+                }
+                return;
+            }
             NavigationStartedEvent::METHOD => {
                 decode::<NavigationStartedEvent>(event.params).map(|started| {
                     (

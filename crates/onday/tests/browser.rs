@@ -118,6 +118,14 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/far" => ("200 OK", "text/html; charset=utf-8", FAR.to_string()),
                 "/cover" => ("200 OK", "text/html; charset=utf-8", COVER.to_string()),
                 "/dialog" => ("200 OK", "text/html; charset=utf-8", DIALOG.to_string()),
+                "/leaving" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Leaving</title><script>\
+                     fetch('/api/slow').catch((error) => console.error('left before the answer', String(error)));\
+                     window.__appReady = true;</script>"
+                        .to_string(),
+                ),
                 "/script-redirect" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -1236,6 +1244,79 @@ async fn firefox_over_bidi() -> Result<()> {
 #[ignore = "needs Firefox; run with --ignored"]
 async fn firefox_over_classic() -> Result<()> {
     scenario(Engine::Firefox, ProtocolPreference::Classic).await
+}
+
+/// What a page logs once a navigation away from it has begun is marked as the
+/// leaving page's, and what the page it lands on logs is not. Firefox cancels the
+/// leaving page's fetch and runs its handler; Chromium may never run it.
+async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine, ProtocolPreference::Auto)).await?;
+    let marked = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        page.goto(&format!("{base}/leaving"), WaitUntil::Ready)
+            .await?;
+        page.goto(&format!("{base}/second"), WaitUntil::Ready)
+            .await?;
+        let arrived = onday::poll_until(
+            || async {
+                page.console_messages(0).await.is_ok_and(|messages| {
+                    messages
+                        .iter()
+                        .any(|message| message.text.contains("second page error"))
+                })
+            },
+            Duration::from_secs(5),
+            onday::Backoff::FAST,
+        )
+        .await;
+        let console = page.console_messages(0).await?;
+        ensure!(arrived, "console: {console:?}");
+        let landed = console
+            .iter()
+            .find(|message| message.text.contains("second page error"))
+            .context("the second page's error is in the console")?;
+        ensure!(
+            !landed.leaving,
+            "the landed page's message is its own: {landed:?}"
+        );
+        let left = console
+            .iter()
+            .find(|message| message.text.contains("left before the answer"));
+        match (engine, left) {
+            (_, Some(left)) => ensure!(left.leaving, "the leaving page's message: {left:?}"),
+            (Engine::Firefox, None) => {
+                bail!("Firefox ran no handler for the cancelled fetch: {console:?}")
+            }
+            (Engine::Chromium | Engine::Webkit, None) => {}
+        }
+        Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    marked?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_marks_what_a_leaving_page_logs() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_marks_what_a_leaving_page_logs() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Chromium).await
 }
 
 /// A drop zone taller than the box that scrolls it settles once scrolled into
