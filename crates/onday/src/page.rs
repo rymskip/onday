@@ -503,14 +503,7 @@ impl Page {
 
     /// Navigate to `url` (relative URLs resolve against the context's `base_url`).
     pub async fn goto(&self, url: &str, wait: WaitUntil) -> Result<()> {
-        let url = match (&self.context.options.base_url, url.contains("://")) {
-            (Some(base), false) => format!(
-                "{}/{}",
-                base.trim_end_matches('/'),
-                url.trim_start_matches('/')
-            ),
-            _ => url.to_string(),
-        };
+        let url = self.context.options.resolve(url);
         let ready = match wait {
             WaitUntil::Ready => self.hooks().ready_script(),
             WaitUntil::Commit | WaitUntil::DomContentLoaded | WaitUntil::Load => None,

@@ -47,6 +47,34 @@ impl Default for ContextOptions {
     }
 }
 
+impl ContextOptions {
+    /// Where a `goto` of `url` leads: a URL naming its own scheme, as `about:blank`
+    /// and `data:` URLs do, is absolute; anything else is relative to `base_url`.
+    pub(crate) fn resolve(&self, url: &str) -> String {
+        match &self.base_url {
+            Some(base) if !has_scheme(url) => format!(
+                "{}/{}",
+                base.trim_end_matches('/'),
+                url.trim_start_matches('/')
+            ),
+            Some(_) | None => url.to_string(),
+        }
+    }
+}
+
+/// Whether `url` opens with a scheme: a letter, then letters, digits, `+`, `-`
+/// or `.` up to a colon (RFC 3986, section 3.1).
+fn has_scheme(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let mut characters = scheme.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|rest| rest.is_ascii_alphanumeric() || matches!(rest, '+' | '-' | '.'))
+}
+
 impl std::fmt::Debug for ContextOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContextOptions")
@@ -413,5 +441,30 @@ impl BrowserContext {
             page.close().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContextOptions;
+
+    #[test]
+    fn a_url_naming_its_scheme_ignores_the_base() {
+        let options = ContextOptions {
+            base_url: Some("http://app.localhost/".to_string()),
+            ..ContextOptions::default()
+        };
+        assert_eq!(options.resolve("about:blank"), "about:blank");
+        assert_eq!(options.resolve("data:text/html,hi"), "data:text/html,hi");
+        assert_eq!(
+            options.resolve("https://other.test/x"),
+            "https://other.test/x"
+        );
+        assert_eq!(options.resolve("/login"), "http://app.localhost/login");
+        assert_eq!(
+            options.resolve("login?next=a:b"),
+            "http://app.localhost/login?next=a:b"
+        );
+        assert_eq!(ContextOptions::default().resolve("/login"), "/login");
     }
 }
