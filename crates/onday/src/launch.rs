@@ -81,9 +81,11 @@ impl Coverage {
             },
             directed_downloads: full_bidi,
             full_page_screenshots: protocol == Protocol::Bidi,
+            // Safari's driver takes an authenticator and then answers no ceremony
+            // with it; minidriver has no such command.
             virtual_authenticators: match engine {
-                Engine::Chromium | Engine::Firefox | Engine::Safari => true,
-                Engine::Webkit => false,
+                Engine::Chromium | Engine::Firefox => true,
+                Engine::Webkit | Engine::Safari => false,
             },
         }
     }

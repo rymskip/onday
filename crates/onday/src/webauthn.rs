@@ -80,7 +80,7 @@ impl Page {
     ) -> Result<Authenticator> {
         if !self.context.session.coverage.virtual_authenticators {
             bail!(
-                "{}'s driver has no virtual authenticators",
+                "{} cannot answer a ceremony through a virtual authenticator",
                 self.context.browser.engine
             );
         }

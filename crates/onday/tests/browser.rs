@@ -1642,6 +1642,37 @@ async fn firefox_answers_a_passkey_ceremony() -> Result<()> {
     passkey_ceremony(Engine::Firefox).await
 }
 
+/// Safari's driver takes a virtual authenticator and then lets every ceremony
+/// time out, so attaching one is refused rather than left to hang.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_refuses_a_virtual_authenticator() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari, ProtocolPreference::Auto)).await?;
+    let refused = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/"), WaitUntil::Commit).await?;
+        let refusal = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await
+            .err()
+            .context("Safari took a virtual authenticator")?;
+        ensure!(
+            format!("{refusal:#}").contains("cannot answer a ceremony"),
+            "the refusal said {refusal:#}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    refused.and(closed)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_answers_a_passkey_ceremony() -> Result<()> {

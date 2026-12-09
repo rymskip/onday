@@ -31,7 +31,7 @@ silently skipped.
 | Request interception | `page.route` | not available | not available |
 | Downloads directory | `ContextOptions::downloads_dir` | not available | not available |
 | Screenshots | viewport, full page, element | viewport, full page, element | viewport, element |
-| WebAuthn authenticators | yes | no | yes |
+| WebAuthn authenticators | yes | no | Chrome only |
 
 ## Engines
 
