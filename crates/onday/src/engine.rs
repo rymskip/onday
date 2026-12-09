@@ -116,6 +116,19 @@ fn chromium_capabilities(options: &LaunchOptions) -> Result<Capabilities> {
 
 fn firefox_capabilities(options: &LaunchOptions) -> Result<Capabilities> {
     let mut caps = DesiredCapabilities::firefox();
+    // Virtual authenticators live in Firefox's soft token. Without these a
+    // ceremony goes to macOS passkeys or waits for a USB key, never reaching one.
+    let mut prefs = thirtyfour::common::capabilities::firefox::FirefoxPreferences::new();
+    for (pref, value) in [
+        ("security.webauthn.enable_macos_passkeys", false),
+        ("security.webauth.webauthn_enable_softtoken", true),
+        ("security.webauth.webauthn_enable_usbtoken", false),
+    ] {
+        prefs
+            .set(pref, value)
+            .with_context(|| format!("firefox pref {pref}"))?;
+    }
+    caps.set_preferences(prefs).context("firefox prefs")?;
     if options.headless {
         caps.set_headless().context("headless arg")?;
     }

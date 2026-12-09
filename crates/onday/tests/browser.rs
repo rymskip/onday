@@ -118,6 +118,26 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/far" => ("200 OK", "text/html; charset=utf-8", FAR.to_string()),
                 "/cover" => ("200 OK", "text/html; charset=utf-8", COVER.to_string()),
                 "/dialog" => ("200 OK", "text/html; charset=utf-8", DIALOG.to_string()),
+                "/passkey" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Passkey</title>\
+                     <button id=\"enroll\">Enroll</button><p id=\"outcome\">idle</p><script>\
+                     document.getElementById('enroll').addEventListener('click', async () => {\
+                       const outcome = document.getElementById('outcome');\
+                       try {\
+                         const credential = await navigator.credentials.create({ publicKey: {\
+                           challenge: new Uint8Array(32), rp: { name: 'fixture' },\
+                           user: { id: new Uint8Array(16), name: 'person', displayName: 'Person' },\
+                           pubKeyCredParams: [{ type: 'public-key', alg: -7 }],\
+                           authenticatorSelection: { residentKey: 'required', userVerification: 'required' },\
+                           timeout: 10000 } });\
+                         outcome.textContent = credential === null ? 'none' : 'enrolled';\
+                       } catch (error) { outcome.textContent = 'refused: ' + error.name; }\
+                     });\
+                     window.__appReady = true;</script>"
+                        .to_string(),
+                ),
                 "/leaving" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -1305,6 +1325,52 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
     let closed = browser.close().await;
     marked?;
     closed
+}
+
+/// A ceremony on a tab with a virtual authenticator is answered by it.
+async fn passkey_ceremony(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine, ProtocolPreference::Auto)).await?;
+    let enrolled = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(15));
+        // WebAuthn refuses an IP address as the relying party.
+        let host = base.replace("127.0.0.1", "localhost");
+        page.goto(&format!("{host}/passkey"), WaitUntil::Ready)
+            .await?;
+        let authenticator = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        page.locator("#enroll").click().await?;
+        expect(&page.locator("#outcome"))
+            .to_have_text("enrolled")
+            .await?;
+        page.remove_virtual_authenticator(&authenticator).await
+    }
+    .await;
+    let closed = browser.close().await;
+    enrolled?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_answers_a_passkey_ceremony() -> Result<()> {
+    passkey_ceremony(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_answers_a_passkey_ceremony() -> Result<()> {
+    passkey_ceremony(Engine::Chromium).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
