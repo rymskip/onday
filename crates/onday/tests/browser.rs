@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use onday::prelude::*;
 use onday::{
-    AppHooks, BrowserGone, Cookie, DialogPolicy, DriverSource, Fulfill, Health, Protocol,
-    ProtocolPreference, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
+    AppHooks, BrowserGone, Cookie, DialogPolicy, DriverSource, Fulfill, Health, PageLoadStrategy,
+    Protocol, ProtocolPreference, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
     VirtualAuthenticatorOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1414,6 +1414,53 @@ async fn webkit_refuses_a_downloads_directory() -> Result<()> {
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_over_classic() -> Result<()> {
     scenario(Engine::Safari, ProtocolPreference::Auto).await
+}
+
+/// Under the `none` page-load strategy a Classic Navigate To answers before the
+/// browser leaves the document it was on, so `goto` waits for it to leave
+/// rather than reading the old document as a navigation that went nowhere.
+async fn navigate_without_waiting_for_load(
+    engine: Engine,
+    preference: ProtocolPreference,
+) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(
+        launch_options(engine, preference).page_load_strategy(PageLoadStrategy::None),
+    )
+    .await?;
+    let navigated = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/"), WaitUntil::Commit).await?;
+        page.goto(&format!("{base}/slow-page"), WaitUntil::Commit)
+            .await
+            .context("navigate to a page that answers slowly")?;
+        let landed = page.url().await?;
+        ensure!(
+            landed.ends_with("/slow-page"),
+            "goto returned on {landed}, not the slow page"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    navigated.and(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_navigates_without_waiting_for_load_over_classic() -> Result<()> {
+    navigate_without_waiting_for_load(Engine::Chromium, ProtocolPreference::Classic).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_navigates_without_waiting_for_load() -> Result<()> {
+    navigate_without_waiting_for_load(Engine::Safari, ProtocolPreference::Auto).await
 }
 
 /// What a page logs once a navigation away from it has begun is marked as the

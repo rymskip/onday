@@ -640,15 +640,28 @@ impl Page {
                 loop {
                     let outcome = match self.classic_navigation_outcome(left.as_deref(), &url).await
                     {
-                        Ok(()) => self.classic_document_settled().await,
+                        Ok(ClassicDeparture::Left) => {
+                            self.classic_document_settled().await.map(|settled| {
+                                if settled {
+                                    ClassicArrival::Settled
+                                } else {
+                                    ClassicArrival::Loading
+                                }
+                            })
+                        }
+                        Ok(ClassicDeparture::Pending) => Ok(ClassicArrival::Leaving),
                         Err(error) => Err(error),
                     };
                     let waiting = started.elapsed() < self.default_timeout();
                     match outcome {
-                        Ok(true) => break,
-                        Ok(false) if waiting => {}
-                        Ok(false) => bail!(
+                        Ok(ClassicArrival::Settled) => break,
+                        Ok(ClassicArrival::Loading | ClassicArrival::Leaving) if waiting => {}
+                        Ok(ClassicArrival::Loading) => bail!(
                             "the navigation to {url} reached a document that never finished loading"
+                        ),
+                        Ok(ClassicArrival::Leaving) => bail!(
+                            "the navigation to {url} never left {}",
+                            left.as_deref().unwrap_or("the document it started on")
                         ),
                         Err(error) if waiting && window_between_documents(&error) => {
                             tracing::debug!(
@@ -752,18 +765,30 @@ impl Page {
         .context("ask the document where it navigates")
     }
 
-    /// Whether a Classic navigation from the document at `left` to `url` failed.
-    /// A failed navigation can be reported as done while the document it never
-    /// left is still current: WebKit's keeps it, Safari's replaces it with its
-    /// error page a moment later. So that is checked before the error page,
-    /// which may not be there yet.
-    async fn classic_navigation_outcome(&self, left: Option<&str>, url: &str) -> Result<()> {
+    /// Whether a Classic navigation from the document at `left` to `url` has left
+    /// it, or failed. A failed navigation can be reported as done while the
+    /// document it never left is still current: WebKit's keeps it, Safari's
+    /// replaces it with its error page a moment later. So that is checked before
+    /// the error page, which may not be there yet. Under the `none` page-load
+    /// strategy Navigate To answers before the browser leaves the document, so
+    /// there a current one is still on its way out.
+    async fn classic_navigation_outcome(
+        &self,
+        left: Option<&str>,
+        url: &str,
+    ) -> Result<ClassicDeparture> {
         if let Some(left) = left.filter(|left| !moves_within(left, url))
             && self.navigation_stamped().await?
         {
-            bail!("the navigation to {url} never left {left}");
+            return match self.context.browser.options.page_load_strategy {
+                PageLoadStrategy::None => Ok(ClassicDeparture::Pending),
+                PageLoadStrategy::Normal | PageLoadStrategy::Eager => {
+                    bail!("the navigation to {url} never left {left}")
+                }
+            };
         }
-        self.fail_on_error_page().await
+        self.fail_on_error_page().await?;
+        Ok(ClassicDeparture::Left)
     }
 
     /// Whether the document the window shows has reached what the page-load
@@ -2651,6 +2676,24 @@ fn window_between_documents(error: &anyhow::Error) -> bool {
             .downcast_ref::<WebDriverError>()
             .is_some_and(|error| matches!(error.as_inner(), WebDriverErrorInner::NoSuchWindow(_)))
     })
+}
+
+/// Where a Classic navigation stands against the document it started on.
+enum ClassicDeparture {
+    /// The browser has left it.
+    Left,
+    /// Still current, as it is under the `none` page-load strategy until the
+    /// browser starts on the next document.
+    Pending,
+}
+
+/// Where a Classic navigation stands against what its page-load strategy promised.
+enum ClassicArrival {
+    Settled,
+    /// On the new document, which has not loaded as far as promised.
+    Loading,
+    /// Not yet off the document it started on.
+    Leaving,
 }
 
 /// Whether navigating from `from` to `to` only moves to a fragment of the same
