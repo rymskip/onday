@@ -49,7 +49,7 @@ pub struct LaunchParams {
     #[serde(default)]
     pub executable_path: Option<String>,
     #[schemars(
-        description = "Force WebDriver Classic instead of BiDi (default: the current setting)"
+        description = "Force WebDriver Classic instead of BiDi, for Chromium; Firefox refuses it and WebKit always speaks Classic (default: the current setting)"
     )]
     #[serde(default)]
     pub classic: Option<bool>,

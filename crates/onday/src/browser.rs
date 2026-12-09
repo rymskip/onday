@@ -70,6 +70,14 @@ impl Session {
         } else {
             None
         };
+        if bidi.is_none() && engine == Engine::Firefox {
+            if let Err(error) = driver.quit().await {
+                tracing::warn!("closing the Firefox that offered no BiDi failed: {error}");
+            }
+            bail!(
+                "geckodriver offered no WebDriver BiDi connection; onday drives Firefox over BiDi only"
+            );
+        }
         if bidi.is_some() && engine == Engine::Chromium {
             // A driver that keeps its mapper somewhere else has no log to remove.
             if let Err(error) = crate::mapper::silence_log(&driver).await {

@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 
 use crate::channel::BidiChannel;
 use crate::context::{BrowserContext, ContextInner};
+use crate::engine::Engine;
 use crate::events::{ConsoleMessage, Dialog, DialogPolicy, LoadPhase, NetworkEntry, PageEvents};
 use crate::frame::{Frame, FrameRegistry, FrameTarget};
 use crate::hooks::AppHooks;
@@ -59,20 +60,65 @@ pub(crate) struct Hit {
     pub(crate) outside: bool,
 }
 
-/// An element and a point of it in its frame's viewport. Classic drivers disagree on
-/// which viewport a frame's coordinates mean, so Classic pointer moves are expressed
-/// relative to this element instead, which the spec pins down.
+/// An element and a point of it, in its frame's viewport and in the top-level one.
+/// Drivers map a frame's coordinates unreliably: Classic ones disagree on which
+/// viewport they mean, and Firefox over BiDi drops the transforms around an
+/// in-process frame. So Classic moves are offset from this element, which the
+/// spec pins down, and BiDi moves are carried into the top-level viewport.
 #[derive(Clone, Copy)]
 pub(crate) struct Anchor<'a> {
     pub(crate) element: &'a ElementRef,
-    pub(crate) horizontal: i64,
-    pub(crate) vertical: i64,
+    pub(crate) local: (i64, i64),
+    pub(crate) top: (i64, i64),
 }
 
-/// Where a click lands: `(x, y)` in `frame`'s viewport, anchored for Classic input.
+/// What a pointer move's coordinates are measured in.
+#[derive(Clone, Copy)]
+pub(crate) enum PointerOrigin<'a> {
+    /// The top-level viewport.
+    Viewport,
+    /// The viewport of the anchor's frame.
+    Element(Anchor<'a>),
+}
+
+impl PointerOrigin<'_> {
+    fn frame(&self) -> Frame {
+        match self {
+            PointerOrigin::Viewport => Frame::top(),
+            PointerOrigin::Element(anchor) => anchor.element.frame.clone(),
+        }
+    }
+}
+
+/// Carry a move measured in `anchor`'s frame into the top-level viewport, by the
+/// offset `anchor` places that frame at.
+fn to_top_level(action: PointerAction, anchor: Anchor<'_>) -> Result<PointerAction> {
+    let PointerAction::Move {
+        horizontal,
+        vertical,
+        origin,
+    } = action
+    else {
+        return Ok(action);
+    };
+    let shift = |local: i64, anchor_local: i64, anchor_top: i64| {
+        anchor_top
+            .checked_sub(anchor_local)
+            .and_then(|offset| local.checked_add(offset))
+            .ok_or_else(|| {
+                anyhow!("pointer move ({horizontal}, {vertical}) overflows the viewport")
+            })
+    };
+    Ok(PointerAction::Move {
+        horizontal: shift(horizontal, anchor.local.0, anchor.top.0)?,
+        vertical: shift(vertical, anchor.local.1, anchor.top.1)?,
+        origin,
+    })
+}
+
+/// Where a click lands: `(x, y)` measured from `origin`.
 pub(crate) struct ClickPoint<'a> {
-    pub(crate) frame: &'a Frame,
-    pub(crate) anchor: Option<Anchor<'a>>,
+    pub(crate) origin: PointerOrigin<'a>,
     pub(crate) horizontal: i64,
     pub(crate) vertical: i64,
 }
@@ -385,6 +431,14 @@ impl Page {
 
     pub fn protocol(&self) -> Protocol {
         self.context.session.protocol()
+    }
+
+    /// Whether the driver carries an HTML5 drag from pointer input to its drop.
+    pub(crate) fn carries_native_drags(&self) -> bool {
+        match self.context.browser.engine {
+            Engine::Chromium => self.protocol() == Protocol::Bidi,
+            Engine::Firefox | Engine::Webkit => false,
+        }
     }
 
     /// The context this tab belongs to, which holds its sibling tabs and its
@@ -1392,17 +1446,23 @@ impl Page {
         }
     }
 
-    /// Pointer input to `frame`, in its viewport's coordinates. Input goes to the
-    /// frame itself because engines do not all route top-level input into
-    /// out-of-process frames.
+    /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level
+    /// context, which every engine hit-tests into any frame (Firefox through its
+    /// window-level mouse events); Classic sends it to the anchor's frame.
     pub(crate) async fn pointer(
         &self,
-        frame: &Frame,
-        anchor: Option<Anchor<'_>>,
+        origin: PointerOrigin<'_>,
         actions: Vec<PointerAction>,
     ) -> Result<()> {
         match &self.inner.target {
             PageTarget::Bidi(_) => {
+                let actions = match origin {
+                    PointerOrigin::Viewport => actions,
+                    PointerOrigin::Element(anchor) => actions
+                        .into_iter()
+                        .map(|action| to_top_level(action, anchor))
+                        .collect::<Result<_>>()?,
+                };
                 let source = SourceActions::Pointer {
                     id: "onday-mouse".to_string(),
                     parameters: PointerParameters {
@@ -1410,15 +1470,18 @@ impl Page {
                     },
                     actions,
                 };
-                self.perform(&self.frame_context(frame).await?, source, "pointer")
+                self.perform(&self.frame_context(&Frame::top()).await?, source, "pointer")
                     .await
             }
             PageTarget::Classic(_) => {
-                let origin = match anchor {
-                    Some(anchor) => Some(self.classic_origin(frame, anchor).await?),
-                    None => None,
+                let frame = origin.frame();
+                let element = match origin {
+                    PointerOrigin::Viewport => None,
+                    PointerOrigin::Element(anchor) => {
+                        Some(self.classic_origin(&frame, anchor).await?)
+                    }
                 };
-                self.in_classic_frame(frame, || self.classic_pointer(origin, actions))
+                self.in_classic_frame(&frame, || self.classic_pointer(element, actions))
                     .await
             }
         }
@@ -1436,8 +1499,8 @@ impl Page {
     ) -> Result<(WebElement, i64, i64)> {
         let args = [
             JsArg::El(anchor.element.clone()),
-            JsArg::Int(anchor.horizontal),
-            JsArg::Int(anchor.vertical),
+            JsArg::Int(anchor.local.0),
+            JsArg::Int(anchor.local.1),
         ]
         .iter()
         .map(JsArg::to_classic)
@@ -1526,11 +1589,11 @@ impl Page {
         modifiers: &[String],
     ) -> Result<()> {
         let ClickPoint {
-            frame,
-            anchor,
+            origin,
             horizontal,
             vertical,
         } = point;
+        let frame = &origin.frame();
         if let PageTarget::Classic(_) = &self.inner.target
             && button != MouseButton::Left
         {
@@ -1540,7 +1603,7 @@ impl Page {
                     vertical,
                     origin: "viewport",
                 }];
-                self.pointer(frame, anchor, actions).await?;
+                self.pointer(origin, actions).await?;
                 return self
                     .in_classic_frame(frame, || async {
                         self.driver()
@@ -1575,7 +1638,7 @@ impl Page {
                 button: button.code(),
             });
         }
-        let clicked = self.pointer(frame, anchor, actions).await;
+        let clicked = self.pointer(origin, actions).await;
         self.keys(
             frame,
             modifiers
@@ -2249,8 +2312,7 @@ impl Mouse<'_> {
         self.page
             .click_at(
                 ClickPoint {
-                    frame: &Frame::top(),
-                    anchor: None,
+                    origin: PointerOrigin::Viewport,
                     horizontal,
                     vertical,
                 },
@@ -2264,8 +2326,7 @@ impl Mouse<'_> {
     pub async fn move_to(&self, horizontal: i64, vertical: i64) -> Result<()> {
         self.page
             .pointer(
-                &Frame::top(),
-                None,
+                PointerOrigin::Viewport,
                 vec![PointerAction::Move {
                     horizontal,
                     vertical,
@@ -2293,7 +2354,7 @@ impl Mouse<'_> {
             bail!("a stroke needs a point to start at");
         }
         actions.push(PointerAction::Up { button: 0 });
-        self.page.pointer(&Frame::top(), None, actions).await
+        self.page.pointer(PointerOrigin::Viewport, actions).await
     }
 
     pub async fn wheel(&self, delta_x: i64, delta_y: i64) -> Result<()> {

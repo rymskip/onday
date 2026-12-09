@@ -9,7 +9,8 @@ use serde::de::DeserializeOwned;
 use crate::frame::Frame;
 use crate::keys::parse_chord;
 use crate::page::{
-    Anchor, ClickPoint, ElementRef, Hit, JsArg, MouseButton, Page, Resolution, abbreviate, quote,
+    Anchor, ClickPoint, ElementRef, Hit, JsArg, MouseButton, Page, PointerOrigin, Resolution,
+    abbreviate, quote,
 };
 use crate::poll::{Backoff, poll_until_ok};
 use crate::proto::{KeyAction, PointerAction};
@@ -124,12 +125,12 @@ struct Aim {
 }
 
 impl Aim {
-    fn anchor(&self) -> Anchor<'_> {
-        Anchor {
+    fn origin(&self) -> PointerOrigin<'_> {
+        PointerOrigin::Element(Anchor {
             element: &self.element,
-            horizontal: self.local.0,
-            vertical: self.local.1,
-        }
+            local: self.local,
+            top: self.top,
+        })
     }
 }
 
@@ -738,8 +739,7 @@ impl Locator {
                 .page
                 .click_at(
                     ClickPoint {
-                        frame: &aim.element.frame,
-                        anchor: Some(aim.anchor()),
+                        origin: aim.origin(),
                         horizontal,
                         vertical,
                     },
@@ -787,11 +787,7 @@ impl Locator {
             let (horizontal, vertical) = aim.local;
             let moved = self
                 .page
-                .pointer(
-                    &aim.element.frame,
-                    Some(aim.anchor()),
-                    vec![pointer_move((horizontal, vertical))],
-                )
+                .pointer(aim.origin(), vec![pointer_move((horizontal, vertical))])
                 .await;
             let missed = self.lift_guard(&aim, pointer).await;
             if let Err(failure) = &moved
@@ -891,8 +887,7 @@ impl Locator {
                 .page
                 .click_at(
                     ClickPoint {
-                        frame: &aim.element.frame,
-                        anchor: Some(aim.anchor()),
+                        origin: aim.origin(),
                         horizontal,
                         vertical,
                     },
@@ -1129,54 +1124,65 @@ impl Locator {
             }
             if html5 {
                 self.page
-                    .call_on::<()>(&from.element, "(lib) => lib.watchDrag()", Vec::new())
+                    .call_on::<()>(
+                        &from.element,
+                        "(lib, carried) => lib.watchDrag(carried)",
+                        vec![JsArg::Bool(self.page.carries_native_drags())],
+                    )
                     .await
                     .context("watch for a native drag")?;
             }
             // Across frames a real mouse stays one gesture in top-level coordinates.
-            let (frame, anchor, start) = if same_frame {
-                (from.element.frame.clone(), Some(from.anchor()), from.local)
+            let (origin, start) = if same_frame {
+                (from.origin(), from.local)
             } else {
-                (Frame::top(), None, from.top)
+                (PointerOrigin::Viewport, from.top)
             };
             self.page
-                .pointer(&frame, anchor, vec![pointer_move(start)])
+                .pointer(origin, vec![pointer_move(start)])
                 .await
                 .with_context(|| format!("move onto {}", self.selector))?;
             self.page
-                .pointer(&frame, anchor, vec![PointerAction::Down { button: 0 }])
+                .pointer(origin, vec![PointerAction::Down { button: 0 }])
                 .await
                 .with_context(|| format!("press on {}", self.selector))?;
             match self.lift_guard(&from, press).await {
                 None => {
-                    pressed = Some((from, html5, same_frame, frame));
+                    pressed = Some((from, html5, same_frame));
                     break;
                 }
                 Some(why) => last.record(why),
             }
         }
-        let Some((from, html5, same_frame, frame)) = pressed else {
+        let Some((from, html5, same_frame)) = pressed else {
             bail!("drag {}: {last}", self.selector);
         };
         let to = target.aim_drop(drop, started, timeout).await?;
         // Classic input is anchored to the element it heads for, which the
         // driver scrolls into view: anchored to the source, the move would scroll
         // the source back and leave the target where it was aimed.
-        let (end, anchor) = if same_frame {
-            (to.local, Some(to.anchor()))
+        let (origin, end) = if same_frame {
+            (to.origin(), to.local)
         } else {
-            (to.top, None)
+            (PointerOrigin::Viewport, to.top)
         };
         self.page
-            .pointer(&frame, anchor, vec![pointer_move(end)])
+            .pointer(origin, vec![pointer_move(end)])
             .await
             .with_context(|| format!("move onto {}", target.selector))?;
         self.page
-            .pointer(&frame, anchor, vec![PointerAction::Up { button: 0 }])
+            .pointer(origin, vec![PointerAction::Up { button: 0 }])
             .await
             .with_context(|| format!("release on {}", target.selector))?;
         if !html5 {
             return Ok(());
+        }
+        if !self.page.carries_native_drags() {
+            self.page
+                .call_on::<()>(&from.element, "(lib) => lib.unwatchDrag()", Vec::new())
+                .await
+                .context("stop watching for a native drag")?;
+            return self.drop_by_events(&from, &to, target, None).await;
         }
         let native: NativeDrag = self
             .page

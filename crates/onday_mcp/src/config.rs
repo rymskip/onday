@@ -36,7 +36,7 @@ pub struct Config {
     #[arg(long, env = "ONDAY_ISOLATED", value_parser = FalseyValueParser::new())]
     pub isolated: bool,
 
-    /// Speak WebDriver Classic only, never BiDi.
+    /// Speak WebDriver Classic only, never BiDi. Firefox refuses it.
     #[arg(long, env = "ONDAY_CLASSIC", value_parser = FalseyValueParser::new())]
     pub classic: bool,
 

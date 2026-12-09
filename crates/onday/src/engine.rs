@@ -34,6 +34,9 @@ impl Engine {
 
     /// Capabilities for a new session of this engine.
     pub(crate) fn capabilities(self, options: &LaunchOptions) -> Result<Capabilities> {
+        if self == Engine::Firefox && options.protocol == ProtocolPreference::Classic {
+            bail!("Firefox is driven over WebDriver BiDi only; leave the protocol on Auto");
+        }
         let mut caps = match self {
             Engine::Chromium => chromium_capabilities(options)?,
             Engine::Firefox => firefox_capabilities(options)?,
@@ -128,6 +131,13 @@ fn firefox_capabilities(options: &LaunchOptions) -> Result<Capabilities> {
             .set(pref, value)
             .with_context(|| format!("firefox pref {pref}"))?;
     }
+    // Mouse input is synthesized at the browser window, where it is hit-tested
+    // as a person's would be. By default it is sent inside the target frame,
+    // which never reaches another process and ignores the transforms around a
+    // frame in this one.
+    prefs
+        .set("remote.events.async.mouse.enabled", true)
+        .context("firefox pref remote.events.async.mouse.enabled")?;
     caps.set_preferences(prefs).context("firefox prefs")?;
     if options.headless {
         caps.set_headless().context("headless arg")?;
@@ -189,4 +199,26 @@ fn webkit_capabilities(options: &LaunchOptions) -> Result<Capabilities> {
     )
     .context("webkitgtk options")?;
     Ok(caps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Engine;
+    use crate::launch::{LaunchOptions, ProtocolPreference};
+
+    #[test]
+    fn firefox_refuses_classic() {
+        let classic = LaunchOptions::new(Engine::Firefox).protocol(ProtocolPreference::Classic);
+        let refused = Engine::Firefox.capabilities(&classic);
+        assert!(
+            refused.is_err_and(|error| error.to_string().contains("BiDi only")),
+            "Firefox took a Classic session"
+        );
+        assert!(
+            Engine::Firefox
+                .capabilities(&LaunchOptions::new(Engine::Firefox))
+                .is_ok()
+        );
+        assert!(Engine::Chromium.capabilities(&classic).is_ok());
+    }
 }

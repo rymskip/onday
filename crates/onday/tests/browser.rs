@@ -23,6 +23,8 @@ const FRAME: &str = include_str!("fixture/frame.html");
 const SHOT: &str = include_str!("fixture/shot.html");
 const TALL: &str = include_str!("fixture/tall.html");
 const FAR: &str = include_str!("fixture/far.html");
+const DEEP: &str = include_str!("fixture/deep.html");
+const DEEP_FRAME: &str = include_str!("fixture/deep-frame.html");
 const COVER: &str = include_str!("fixture/cover.html");
 const DIALOG: &str = include_str!("fixture/dialog.html");
 const RESTART: &str = include_str!("fixture/restart.html");
@@ -116,6 +118,17 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/shot" => ("200 OK", "text/html; charset=utf-8", SHOT.to_string()),
                 "/tall" => ("200 OK", "text/html; charset=utf-8", TALL.to_string()),
                 "/far" => ("200 OK", "text/html; charset=utf-8", FAR.to_string()),
+                "/deep" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    DEEP.replace("__DEEP_ORIGIN__", &remote_origin),
+                ),
+                "/deep-same" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    DEEP.replace("__DEEP_ORIGIN__", ""),
+                ),
+                "/deep-frame" => ("200 OK", "text/html; charset=utf-8", DEEP_FRAME.to_string()),
                 "/cover" => ("200 OK", "text/html; charset=utf-8", COVER.to_string()),
                 "/dialog" => ("200 OK", "text/html; charset=utf-8", DIALOG.to_string()),
                 "/passkey" => (
@@ -1260,12 +1273,6 @@ async fn firefox_over_bidi() -> Result<()> {
     scenario(Engine::Firefox, ProtocolPreference::Auto).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Firefox; run with --ignored"]
-async fn firefox_over_classic() -> Result<()> {
-    scenario(Engine::Firefox, ProtocolPreference::Classic).await
-}
-
 /// What a page logs once a navigation away from it has begun is marked as the
 /// leaving page's, and what the page it lands on logs is not. Firefox cancels the
 /// leaving page's fetch and runs its handler; Chromium may never run it.
@@ -1325,6 +1332,84 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
     let closed = browser.close().await;
     marked?;
     closed
+}
+
+/// A press aimed deep inside a frame that sits away from the page's corner lands
+/// on its target, not on the backdrop beside the frame.
+async fn press_deep_in_a_frame(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine, preference)).await?;
+    let pressed = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        // The frame from another site, from another origin of the same site,
+        // and from the page's own origin, then inside a box a transform moves
+        // away from its layout position.
+        let same_site = base.replace("127.0.0.1", "localhost");
+        for url in [
+            format!("{base}/deep"),
+            format!("{same_site}/deep"),
+            format!("{base}/deep-same"),
+            format!("{base}/deep?centred"),
+            format!("{base}/deep-same?centred"),
+        ] {
+            page.goto(&url, WaitUntil::Ready).await?;
+            let frame = page.locator("#deep-frame");
+            frame
+                .locator("#deep-action")
+                .click()
+                .await
+                .with_context(|| format!("press in {url}"))?;
+            expect(&page.locator("#deep-status"))
+                .to_have_text("waiting")
+                .await
+                .with_context(|| format!("the press in {url} missed the frame"))?;
+            expect(&frame.locator("#deep-frame-status"))
+                .to_have_text("pressed")
+                .await
+                .with_context(|| format!("the press in {url}"))?;
+            frame.locator("#deep-input").fill("typed").await?;
+            expect(&frame.locator("#deep-input"))
+                .to_have_value("typed")
+                .await
+                .with_context(|| format!("typing in {url}"))?;
+            expect(&page.locator("#deep-status"))
+                .to_have_text("waiting")
+                .await
+                .with_context(|| format!("the backdrop in {url}"))?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    pressed?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_presses_deep_in_a_frame_over_bidi() -> Result<()> {
+    press_deep_in_a_frame(Engine::Firefox, ProtocolPreference::Auto).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_presses_deep_in_a_frame_over_bidi() -> Result<()> {
+    press_deep_in_a_frame(Engine::Chromium, ProtocolPreference::Auto).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_presses_deep_in_a_frame_over_classic() -> Result<()> {
+    press_deep_in_a_frame(Engine::Chromium, ProtocolPreference::Classic).await
 }
 
 /// A ceremony on a tab with a virtual authenticator is answered by it.

@@ -1151,30 +1151,45 @@
     }
 
     // ── drag and drop ─────────────────────────────────────────────────────
-    // Drivers other than Chromium's BiDi never start an HTML5 drag from WebDriver
-    // input, and none carries one across frames; these fire the drag events in the
-    // pages instead, with the data copied between frames.
+    // Only Chromium's BiDi carries an HTML5 drag from WebDriver input to its drop,
+    // and no driver carries one across frames; elsewhere these fire the drag
+    // events in the pages instead, with the data copied between frames.
     function dragSource(el) {
         return el.closest('[draggable="true"]');
     }
 
-    // A native drag counts only once it is delivered: Firefox starts one from
-    // WebDriver input and then never delivers its drop or dragend. The trusted
-    // drop counts as well as the dragend: a page that re-renders its source on
-    // drop detaches it, and a detached source's dragend never reaches the window.
-    function watchDrag() {
-        const previous = window.__ondayNativeDrag;
-        if (previous && previous.seen) {
-            for (const type of ['dragstart', 'drop', 'dragend']) window.removeEventListener(type, previous.seen, { capture: true });
-        }
-        const state = { started: false, ended: false, seen: null };
+    // A native drag counts only once it is delivered. The trusted drop counts as
+    // well as the dragend: a page that re-renders its source on drop detaches it,
+    // and a detached source's dragend never reaches the window. Where the driver
+    // cannot carry the drag (`carried` false), the browser's dragstart is
+    // cancelled before the page sees it: Firefox starts one and ends it at once,
+    // with no drop.
+    function watchDrag(carried) {
+        unwatchDrag();
+        const state = { started: false, ended: false, seen: null, cancel: null };
         state.seen = (event) => {
             if (!event.isTrusted) return;
             if (event.type === 'dragstart') state.started = true;
             else state.ended = true;
         };
         for (const type of ['dragstart', 'drop', 'dragend']) window.addEventListener(type, state.seen, { capture: true });
+        if (!carried) {
+            state.cancel = (event) => {
+                if (!event.isTrusted) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            };
+            window.addEventListener('dragstart', state.cancel, { capture: true });
+        }
         window.__ondayNativeDrag = state;
+    }
+
+    function unwatchDrag() {
+        const previous = window.__ondayNativeDrag;
+        if (!previous) return;
+        for (const type of ['dragstart', 'drop', 'dragend']) window.removeEventListener(type, previous.seen, { capture: true });
+        if (previous.cancel) window.removeEventListener('dragstart', previous.cancel, { capture: true });
+        window.__ondayNativeDrag = null;
     }
 
     // Whether a trusted drag started, and whether it ended within `waitMs`.
@@ -1435,6 +1450,7 @@
         endHitGuard,
         dragSource,
         watchDrag,
+        unwatchDrag,
         nativeDrag,
         startDrag,
         dropAt,

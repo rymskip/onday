@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Deep frame</title>
+  <style>
+    body { margin: 0; background: #eee; }
+    /* Far enough into the frame that its offset counted twice falls outside it. */
+    #deep-action { position: absolute; left: 200px; top: 240px; width: 120px; height: 40px; }
+    #deep-input { position: absolute; left: 180px; top: 300px; width: 160px; }
+  </style>
+</head>
+<body>
+  <p id="deep-frame-status">idle</p>
+  <button id="deep-action" onclick="document.getElementById('deep-frame-status').textContent = 'pressed'">Deep action</button>
+  <input id="deep-input" aria-label="Deep input">
+</body>
+</html>
