@@ -1,0 +1,10 @@
+# fix/firefox-leaving-page changes
+
+In commit order.
+
+| Date | Commit | Change | Introduced |
+| --- | --- | --- | --- |
+| 2026-12-09 11:38 | d6d54b8 | [feat(events)!: mark what a page logs while it is being left](2026-12-09-1138-leaving-page-messages.md) | e8050d3 (2026-09-12) |
+| 2026-12-09 11:47 | 1101a09 | [fix(page): take a goto URL that names its scheme as absolute](2026-12-09-1147-goto-absolute-schemes.md) | e8050d3 (2026-09-12) |
+| 2026-12-09 12:06 | 2b7ce92 | [fix(engine): let Firefox's virtual authenticators answer passkey ceremonies](2026-12-09-1206-firefox-virtual-authenticators.md) | e8050d3 (2026-09-12) |
+| 2026-12-09 12:06 | 1fa1e34 | [build(deps): move serde off the yanked 1.0.229](2026-12-09-1206-serde-off-yanked.md) | none |
