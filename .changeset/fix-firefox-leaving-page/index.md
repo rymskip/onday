@@ -8,3 +8,4 @@ In commit order.
 | 2026-12-09 11:47 | 1101a09 | [fix(page): take a goto URL that names its scheme as absolute](2026-12-09-1147-goto-absolute-schemes.md) | e8050d3 (2026-09-12) |
 | 2026-12-09 12:06 | 2b7ce92 | [fix(engine): let Firefox's virtual authenticators answer passkey ceremonies](2026-12-09-1206-firefox-virtual-authenticators.md) | e8050d3 (2026-09-12) |
 | 2026-12-09 12:06 | 1fa1e34 | [build(deps): move serde off the yanked 1.0.229](2026-12-09-1206-serde-off-yanked.md) | none |
+| 2026-12-09 14:36 | 9650854 | [fix(input)!: land pointer input in a Firefox frame where a person's would, over BiDi only](2026-12-09-1436-firefox-frame-input.md) | 1f060d1 (2026-09-17) |
