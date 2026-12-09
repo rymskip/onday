@@ -3,7 +3,8 @@
 //! Needs real browsers, so the tests are ignored by default:
 //! `cargo test -p onday --test browser -- --ignored`. Browser binaries come from
 //! `ONDAY_CHROMIUM_EXECUTABLE` / `ONDAY_FIREFOX_EXECUTABLE` when the driver cannot
-//! discover them.
+//! discover them. WebKit on macOS needs `ONDAY_WEBKIT_DRIVER`, the minidriver of a
+//! WebKit build archive.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -12,8 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use onday::prelude::*;
 use onday::{
-    AppHooks, BrowserGone, Cookie, DialogPolicy, Fulfill, Health, Protocol, ProtocolPreference,
-    RouteAction, SameSite, ScreenshotOptions, StrictModeViolation, VirtualAuthenticatorOptions,
+    AppHooks, BrowserGone, Cookie, DialogPolicy, DriverSource, Fulfill, Health, Protocol,
+    ProtocolPreference, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
+    VirtualAuthenticatorOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -196,17 +198,28 @@ impl AppHooks for FixtureHooks {
 }
 
 fn launch_options(engine: Engine, protocol: ProtocolPreference) -> LaunchOptions {
+    // MiniBrowser on macOS and Safari always open a window.
+    let headless = match engine {
+        Engine::Chromium | Engine::Firefox => true,
+        Engine::Webkit => !cfg!(target_os = "macos"),
+        Engine::Safari => false,
+    };
     let mut options = LaunchOptions::new(engine)
         .protocol(protocol)
+        .headless(headless)
         .no_sandbox()
         .window_size(1280, 900);
-    let variable = match engine {
-        Engine::Chromium => "ONDAY_CHROMIUM_EXECUTABLE",
-        Engine::Firefox => "ONDAY_FIREFOX_EXECUTABLE",
-        Engine::Webkit => "ONDAY_WEBKIT_EXECUTABLE",
+    let (executable, driver) = match engine {
+        Engine::Chromium => (Some("ONDAY_CHROMIUM_EXECUTABLE"), None),
+        Engine::Firefox => (Some("ONDAY_FIREFOX_EXECUTABLE"), None),
+        Engine::Webkit => (Some("ONDAY_WEBKIT_EXECUTABLE"), Some("ONDAY_WEBKIT_DRIVER")),
+        Engine::Safari => (None, None),
     };
-    if let Ok(path) = std::env::var(variable) {
+    if let Some(Ok(path)) = executable.map(std::env::var) {
         options = options.executable(path);
+    }
+    if let Some(Ok(path)) = driver.map(std::env::var) {
+        options = options.driver(DriverSource::Binary(path.into()));
     }
     options
 }
@@ -257,10 +270,14 @@ async fn scenario(engine: Engine, preference: ProtocolPreference) -> Result<()> 
     install_tracing();
     let base = serve().await?;
     let browser = Browser::launch(launch_options(engine, preference)).await?;
-    let expected = if preference == ProtocolPreference::Classic {
-        Protocol::Classic
-    } else {
-        Protocol::Bidi
+    // safaridriver opens no BiDi connection unless started with --bidi.
+    let expected = match (preference, engine) {
+        (ProtocolPreference::Classic, _) | (ProtocolPreference::Auto, Engine::Safari) => {
+            Protocol::Classic
+        }
+        (ProtocolPreference::Auto, Engine::Chromium | Engine::Firefox | Engine::Webkit) => {
+            Protocol::Bidi
+        }
     };
     ensure!(
         browser.protocol() == expected,
@@ -275,6 +292,7 @@ async fn scenario(engine: Engine, preference: ProtocolPreference) -> Result<()> 
 
 async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let bidi = browser.protocol() == Protocol::Bidi;
+    let coverage = browser.coverage();
     let context = browser
         .default_context(ContextOptions {
             hooks: Some(Arc::new(FixtureHooks)),
@@ -288,7 +306,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let page = context.page().await?;
     page.set_default_timeout(Duration::from_secs(10));
     redirects(&page, base).await?;
-    warming(&page, base, bidi).await?;
+    warming(&page, base, coverage.navigation_events).await?;
     page.goto(base, WaitUntil::Load).await?;
     expect_page(&page).to_have_title("Onday fixture").await?;
     ensure!(
@@ -320,9 +338,9 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let nothing: Option<String> = page.evaluate("null").await?;
     ensure!(nothing.is_none(), "null should decode as None");
 
-    // Over BiDi the runtime lives in its own sandbox, out of reach of whatever the
-    // page does to its globals. Classic has no sandbox, so this holds for BiDi only.
-    if bidi {
+    // Where the driver has sandboxes the runtime lives in its own, out of reach of
+    // whatever the page does to its globals.
+    if coverage.sandbox {
         page.evaluate::<Option<String>>(
             "(() => { setTimeout(() => { JSON.stringify = () => { throw new Error('page broke JSON'); }; \
              Array.isArray = () => false; document.title = 'sabotaged'; }, 0); return null; })()",
@@ -480,18 +498,27 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         "a tab opened from the page's context is not listed beside it"
     );
     // Each tab takes a virtual authenticator of its own.
-    let on_sibling = sibling
-        .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
-        .await?;
-    let on_page = page
-        .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
-        .await?;
-    ensure!(
-        on_sibling != on_page,
-        "two tabs were handed the same authenticator {on_page:?}"
-    );
-    sibling.remove_virtual_authenticator(&on_sibling).await?;
-    page.remove_virtual_authenticator(&on_page).await?;
+    if coverage.virtual_authenticators {
+        let on_sibling = sibling
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        let on_page = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        ensure!(
+            on_sibling != on_page,
+            "two tabs were handed the same authenticator {on_page:?}"
+        );
+        sibling.remove_virtual_authenticator(&on_sibling).await?;
+        page.remove_virtual_authenticator(&on_page).await?;
+    } else {
+        ensure!(
+            page.add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+                .await
+                .is_err(),
+            "a driver without virtual authenticators attached one"
+        );
+    }
     sibling.close().await?;
     // Every match gets a locator of its own.
     let duplicates = page.get_by_test_id("dup").all().await?;
@@ -589,14 +616,22 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     expect(&remote.locator("#frame-input"))
         .to_have_value("across")
         .await?;
-    let remote_shot = remote.get_by_test_id("component-link").screenshot().await?;
+    let remote_shot = remote
+        .get_by_test_id("component-link")
+        .screenshot()
+        .await
+        .context("screenshot an element in the cross-origin frame")?;
     ensure!(
         remote_shot.starts_with(b"\x89PNG"),
         "cross-origin element shot is not a PNG"
     );
     expect(&frame_status).to_have_text("component 2").await?;
 
-    let shot = canvas.get_by_test_id("component-link").screenshot().await?;
+    let shot = canvas
+        .get_by_test_id("component-link")
+        .screenshot()
+        .await
+        .context("screenshot an element in the same-origin frame")?;
     ensure!(
         shot.starts_with(b"\x89PNG"),
         "framed element shot is not a PNG"
@@ -635,14 +670,17 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     status_is(&page, "confirmed").await?;
 
     // Routing, network and console.
-    if bidi {
+    if coverage.interception {
         page.route("**/api/data", Arc::new(mock_data)).await?;
         page.locator("#fetch-btn").click().await?;
         status_is(&page, "data:mocked").await?;
         page.unroute("**/api/data").await?;
     } else {
         let refused = page.route("**/api/data", Arc::new(mock_data)).await;
-        ensure!(refused.is_err(), "Classic sessions cannot intercept");
+        ensure!(
+            refused.is_err(),
+            "a session without interception routed a request"
+        );
     }
     page.locator("#fetch-btn").click().await?;
     status_is(&page, "data:real").await?;
@@ -711,10 +749,24 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
 
     // Screenshots.
     let full = page
-        .screenshot(ScreenshotOptions { full_page: bidi })
+        .screenshot(ScreenshotOptions {
+            full_page: coverage.full_page_screenshots,
+        })
         .await?;
+    if !coverage.full_page_screenshots {
+        ensure!(
+            page.screenshot(ScreenshotOptions { full_page: true })
+                .await
+                .is_err(),
+            "a session without full-page shots took one"
+        );
+    }
     ensure!(full.starts_with(b"\x89PNG"), "not a PNG");
-    let element = page.locator("h1").screenshot().await?;
+    let element = page
+        .locator("h1")
+        .screenshot()
+        .await
+        .context("screenshot a top-level element")?;
     ensure!(element.starts_with(b"\x89PNG"), "element shot is not a PNG");
     element_shot_is_the_element(&page, base).await?;
     drop_onto_a_target_taller_than_its_box(&page, base).await?;
@@ -724,7 +776,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     click_an_item_of_a_menu_scrolling_closes(&page, base).await?;
     clicks_never_shift_what_a_person_cannot_scroll(&page, base).await?;
     type_into_an_input_low_in_a_fixed_dialog(&page, base).await?;
-    if bidi {
+    if coverage.sandbox {
         inspect_runs_under_pristine_globals(&page, base).await?;
     }
 
@@ -770,6 +822,18 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
             && flavor.same_site == Some(SameSite::Lax),
         "the cookie came back as {flavor:?}"
     );
+    if !browser.coverage().extra_contexts {
+        let refused = browser
+            .new_context(ContextOptions::default())
+            .await
+            .err()
+            .context("a second context opened where the driver allows one session")?;
+        ensure!(
+            format!("{refused:#}").contains("one automation session"),
+            "unexpected refusal of a second context: {refused:#}"
+        );
+        return Ok(());
+    }
     let other = browser.new_context(ContextOptions::default()).await?;
     let other_page = other.page().await?;
     other_page.goto(base, WaitUntil::Load).await?;
@@ -786,14 +850,15 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
 }
 
 /// Network idle waits out a fetch the page left open, and names it when the
-/// deadline passes first. Classic sees no request until it finishes.
+/// deadline passes first. Without live network events no request is seen until
+/// it finishes.
 async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> {
     page.goto(base, WaitUntil::Load)
         .await
         .context("open the page whose fetch is left open")?;
     page.evaluate::<bool>("(() => { window.__slow = fetch('/api/slow'); return true; })()")
         .await?;
-    if browser.protocol() == Protocol::Bidi {
+    if browser.coverage().live_network {
         let held = page
             .wait_for_network_idle(Duration::from_millis(200), Duration::from_millis(300))
             .await
@@ -811,7 +876,7 @@ async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> 
 }
 
 /// `goto` settles on wherever a redirect lands, not on the URL it was given.
-async fn warming(page: &Page, base: &str, bidi: bool) -> Result<()> {
+async fn warming(page: &Page, base: &str, navigation_events: bool) -> Result<()> {
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind a port to close")?
@@ -832,8 +897,8 @@ async fn warming(page: &Page, base: &str, bidi: bool) -> Result<()> {
         format!("{refused:#}").contains("after 1 attempt(s)"),
         "warming a refused address failed with {refused:#}"
     );
-    // Classic reports no navigation events, so it cannot tell an interruption.
-    if !bidi {
+    // Without navigation events an interruption cannot be told.
+    if !navigation_events {
         return Ok(());
     }
     // The page being left starts a navigation of its own while the warm's is in
@@ -1273,6 +1338,84 @@ async fn firefox_over_bidi() -> Result<()> {
     scenario(Engine::Firefox, ProtocolPreference::Auto).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+async fn webkit_over_bidi() -> Result<()> {
+    scenario(Engine::Webkit, ProtocolPreference::Auto).await
+}
+
+/// Each WebKit session launches a browser of its own, so two run side by side
+/// and neither sees the other's storage.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+async fn webkit_runs_side_by_side() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let options = launch_options(Engine::Webkit, ProtocolPreference::Auto);
+    let (first, second) =
+        tokio::try_join!(Browser::launch(options.clone()), Browser::launch(options))?;
+    let checked = async {
+        let first_page = first
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        let second_page = second
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        first_page.goto(base.as_str(), WaitUntil::Load).await?;
+        second_page.goto(base.as_str(), WaitUntil::Load).await?;
+        first_page
+            .evaluate::<bool>("(() => { localStorage.setItem('owner', 'first'); return true; })()")
+            .await?;
+        let seen: Option<String> = second_page
+            .evaluate("localStorage.getItem('owner')")
+            .await?;
+        ensure!(seen.is_none(), "the second browser saw {seen:?}");
+        expect_page(&second_page)
+            .to_have_title("Onday fixture")
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let (closed_first, closed_second) = tokio::join!(first.close(), second.close());
+    checked?;
+    closed_first?;
+    closed_second
+}
+
+/// The engine's driver keeps downloads where it chooses, so a context asking
+/// for a downloads directory is refused rather than silently ignored.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+async fn webkit_refuses_a_downloads_directory() -> Result<()> {
+    install_tracing();
+    let browser = Browser::launch(launch_options(Engine::Webkit, ProtocolPreference::Auto)).await?;
+    let opened = browser
+        .default_context(ContextOptions {
+            downloads_dir: Some(std::env::temp_dir().join("onday-webkit-downloads")),
+            ..ContextOptions::default()
+        })
+        .await;
+    let closed = browser.close().await;
+    let refusal = opened
+        .err()
+        .context("a WebKit context took a downloads directory")?;
+    ensure!(
+        format!("{refusal:#}").contains("keeps downloads where its driver puts them"),
+        "the refusal said {refusal:#}"
+    );
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_over_classic() -> Result<()> {
+    scenario(Engine::Safari, ProtocolPreference::Auto).await
+}
+
 /// What a page logs once a navigation away from it has begun is marked as the
 /// leaving page's, and what the page it lands on logs is not. Firefox cancels the
 /// leaving page's fetch and runs its handler; Chromium may never run it.
@@ -1324,7 +1467,7 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
             (Engine::Firefox, None) => {
                 bail!("Firefox ran no handler for the cancelled fetch: {console:?}")
             }
-            (Engine::Chromium | Engine::Webkit, None) => {}
+            (Engine::Chromium | Engine::Webkit | Engine::Safari, None) => {}
         }
         Ok(())
     }

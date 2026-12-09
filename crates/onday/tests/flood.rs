@@ -74,6 +74,7 @@ fn launch_options(engine: Engine) -> LaunchOptions {
         Engine::Chromium => "ONDAY_CHROMIUM_EXECUTABLE",
         Engine::Firefox => "ONDAY_FIREFOX_EXECUTABLE",
         Engine::Webkit => "ONDAY_WEBKIT_EXECUTABLE",
+        Engine::Safari => return options,
     };
     match std::env::var(variable) {
         Ok(path) => options.executable(path),

@@ -3,8 +3,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
-/// JS body that scrolls `el` into view through its nearest user-scrollable
-/// ancestor, then nudges it clear of sticky overlays. Expects `el` in scope.
+/// The runtime's source, with `__ONDAY_VERSION__` standing for its digest.
 const LIB_TEMPLATE: &str = include_str!("js/lib.js");
 
 struct Runtime {
@@ -101,6 +100,36 @@ pub fn init_prelude(scripts: &[String]) -> String {
         .map(|script| format!("try {{\n{script}\n}} catch (e) {{ console.error('onday init script failed', e); }}\n"))
         .collect();
     format!("if (window.__ondayInit !== '{key}') {{ window.__ondayInit = '{key}';\n{body}}}")
+}
+
+/// Preload function installing the runtime and its network capture at the start
+/// of every document, for a BiDi driver that sends no network events. The
+/// driver sends console events, so the capture leaves the console alone.
+pub fn network_capture_preload() -> String {
+    format!(
+        "() => {{\n{}\nwindow.__onday.installCapture({{ console: false }});\n}}",
+        runtime().guard
+    )
+}
+
+/// The global naming where the document asked to navigate to, set by
+/// [`leaving_preload`].
+pub const LEAVING_FOR: &str = "__ondayLeavingFor";
+
+/// Preload function recording on [`LEAVING_FOR`] a navigation to another
+/// document that the page asks for and neither cancels nor intercepts.
+pub fn leaving_preload() -> String {
+    format!(
+        "() => {{\n\
+         if (typeof navigation !== 'object') return;\n\
+         navigation.addEventListener('navigate', (event) => {{\n\
+           if (event.destination.sameDocument) return;\n\
+           queueMicrotask(() => {{\n\
+             if (!event.defaultPrevented && !navigation.transition) window.{LEAVING_FOR} = event.destination.url;\n\
+           }});\n\
+         }});\n\
+         }}"
+    )
 }
 
 /// Wrap a script body as a BiDi preload function.

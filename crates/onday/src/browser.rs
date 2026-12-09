@@ -17,7 +17,7 @@ use crate::channel::{BidiChannel, Health, Liveness};
 use crate::context::{BrowserContext, ContextOptions};
 use crate::engine::Engine;
 use crate::events::EventHub;
-use crate::launch::{DriverSource, LaunchOptions, Protocol, ProtocolPreference};
+use crate::launch::{Coverage, DriverSource, LaunchOptions, Protocol, ProtocolPreference};
 use crate::page::DEFAULT_TIMEOUT;
 use crate::poll::{Backoff, poll_until};
 
@@ -26,6 +26,7 @@ pub(crate) struct Session {
     pub(crate) driver: WebDriver,
     pub(crate) bidi: Option<BidiChannel>,
     pub(crate) hub: Option<Arc<EventHub>>,
+    pub(crate) coverage: Coverage,
     liveness: Arc<Liveness>,
     /// The Classic window commands currently target; held for a page operation.
     pub(crate) classic_window: tokio::sync::Mutex<Option<WindowHandle>>,
@@ -84,9 +85,17 @@ impl Session {
                 tracing::warn!("the BiDi mapper tab keeps its log: {error:#}");
             }
         }
+        let coverage = Coverage::of(
+            engine,
+            if bidi.is_some() {
+                Protocol::Bidi
+            } else {
+                Protocol::Classic
+            },
+        );
         let hub = match &bidi {
             Some(bidi) => Some(
-                EventHub::start(bidi.clone())
+                EventHub::start(bidi.clone(), coverage)
                     .await
                     .context("start BiDi event routing")?,
             ),
@@ -100,6 +109,7 @@ impl Session {
             driver,
             bidi,
             hub,
+            coverage,
             liveness,
             classic_window: tokio::sync::Mutex::new(Some(window)),
             endpoint,
@@ -243,6 +253,11 @@ impl Browser {
         self.inner.primary.protocol()
     }
 
+    /// What this browser's sessions can do beyond what every driver offers.
+    pub fn coverage(&self) -> Coverage {
+        self.inner.primary.coverage
+    }
+
     pub fn options(&self) -> &LaunchOptions {
         &self.inner.options
     }
@@ -287,10 +302,12 @@ impl Browser {
         .await
     }
 
-    /// A fresh, isolated context: a BiDi user context, or a new session on Classic.
+    /// A fresh, isolated context: a BiDi user context where the driver has them,
+    /// otherwise a new session, with a browser of its own where the driver
+    /// launches one per session.
     pub async fn new_context(&self, options: ContextOptions) -> Result<BrowserContext> {
         match &self.inner.primary.bidi {
-            Some(bidi) => {
+            Some(bidi) if self.inner.primary.coverage.user_contexts => {
                 let user_context = bidi.send(CreateUserContext::default()).await?.user_context;
                 BrowserContext::open(
                     self.inner.clone(),
@@ -301,7 +318,12 @@ impl Browser {
                 )
                 .await
             }
-            None => {
+            _ if !self.inner.primary.coverage.extra_contexts => bail!(
+                "{} allows one automation session per machine, so this browser has no room for \
+                 another context",
+                self.inner.engine
+            ),
+            _ => {
                 let session = Arc::new(self.inner.open_session().await?);
                 BrowserContext::open(self.inner.clone(), session, None, true, options).await
             }
@@ -321,10 +343,15 @@ async fn endpoint_for(options: &LaunchOptions) -> Result<Endpoint> {
     let kind = match options.engine {
         Engine::Chromium => BrowserKind::Chrome,
         Engine::Firefox => BrowserKind::Firefox,
-        Engine::Webkit if cfg!(target_os = "macos") => BrowserKind::Safari,
+        Engine::Safari => BrowserKind::Safari,
         Engine::Webkit => {
             let binary = match &options.driver {
                 DriverSource::Binary(path) => path.clone(),
+                DriverSource::Managed | DriverSource::Remote(_) if cfg!(target_os = "macos") => bail!(
+                    "webkit on macOS runs minidriver from a WebKit build: download one from \
+                     https://webkit.org/build-archives/ and pass the path of its Release/minidriver, \
+                     or use the safari engine"
+                ),
                 DriverSource::Managed | DriverSource::Remote(_) => find_on_path("WebKitWebDriver").context(
                     "webkit needs WebKitWebDriver (install WebKitGTK's webdriver package or pass a driver path)",
                 )?,

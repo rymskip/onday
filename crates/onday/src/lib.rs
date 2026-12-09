@@ -37,6 +37,7 @@ mod frame;
 mod mapper;
 mod navigation;
 mod proto;
+mod shot;
 mod snapshot;
 mod typing;
 
@@ -51,7 +52,8 @@ pub use expect::{LocatorAssertions, PageAssertions, expect, expect_page};
 pub use hooks::{AppHooks, DefaultHooks};
 pub use install::{cached_drivers, drivers_dir, install_driver};
 pub use launch::{
-    DriverSource, LaunchOptions, PageLoadStrategy, PromptBehavior, Protocol, ProtocolPreference,
+    Coverage, DriverSource, LaunchOptions, PageLoadStrategy, PromptBehavior, Protocol,
+    ProtocolPreference,
 };
 pub use locator::{
     BoundingBox, ClickOptions, ElementInfo, ElementState, Locator, StrictModeViolation,

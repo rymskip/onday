@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use thirtyfour::bidi::UserContextId;
 use thirtyfour::bidi::modules::browser::{
     DownloadBehavior, RemoveUserContext, SetDownloadBehavior,
@@ -136,6 +136,14 @@ impl BrowserContext {
         owns_session: bool,
         options: ContextOptions,
     ) -> Result<BrowserContext> {
+        if let (Some(dir), false) = (&options.downloads_dir, session.coverage.directed_downloads) {
+            bail!(
+                "{} over {} keeps downloads where its driver puts them, not in {}",
+                browser.engine,
+                session.protocol(),
+                dir.display()
+            );
+        }
         let hooks = options.hooks.clone().unwrap_or_else(hooks::global);
         let mut scripts: Vec<String> = hooks
             .init_scripts()
@@ -157,6 +165,30 @@ impl BrowserContext {
                 owns_session,
             }),
         };
+        if let (Some(bidi), false) = (
+            &context.inner.session.bidi,
+            context.inner.session.coverage.live_network,
+        ) {
+            bidi.send(AddPreloadScript {
+                function_declaration: js::network_capture_preload(),
+                contexts: None,
+                user_contexts: Some(vec![context.inner.user_context_id()]),
+            })
+            .await
+            .context("capture the network in every document")?;
+        }
+        if let (Some(bidi), true) = (
+            &context.inner.session.bidi,
+            context.inner.browser.engine.defers_scheduled_navigations(),
+        ) {
+            bidi.send(AddPreloadScript {
+                function_declaration: js::leaving_preload(),
+                contexts: None,
+                user_contexts: Some(vec![context.inner.user_context_id()]),
+            })
+            .await
+            .context("record the navigations documents ask for")?;
+        }
         for script in scripts {
             context.add_init_script(&script).await?;
         }

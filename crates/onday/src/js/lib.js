@@ -1347,8 +1347,9 @@
         };
     }
 
-    // ── classic-protocol capture (BiDi sessions use native events) ─────────
-    function installCapture() {
+    // ── in-page capture, for drivers that send no live console or network events ─
+    // `console` is false where the driver sends console events but no network ones.
+    function installCapture({ console: withConsole }) {
         if (window.__ondayCapture) return false;
         window.__ondayCapture = true;
         const restore = (key) => {
@@ -1377,15 +1378,17 @@
             if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
             return String(a);
         };
-        for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
-            const original = console[level];
-            console[level] = function (...args) {
-                record('console', { level: level === 'log' ? 'info' : level, text: args.map(fmt).join(' '), time: Date.now() });
-                return original.apply(console, args);
-            };
+        if (withConsole) {
+            for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+                const original = console[level];
+                console[level] = function (...args) {
+                    record('console', { level: level === 'log' ? 'info' : level, text: args.map(fmt).join(' '), time: Date.now() });
+                    return original.apply(console, args);
+                };
+            }
+            window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now() }));
+            window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now() }));
         }
-        window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now() }));
-        window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now() }));
         const originalFetch = window.fetch;
         window.fetch = function (input, init) {
             const method = ((init && init.method) || (typeof input === 'object' && input.method) || 'GET').toUpperCase();

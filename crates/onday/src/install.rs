@@ -83,7 +83,7 @@ pub(crate) fn manager_for(engine: Engine) -> WebDriverManagerBuilder {
     let builder = WebDriverManager::builder().cache_dir(drivers_dir());
     match engine {
         Engine::Firefox => builder.latest(),
-        Engine::Chromium | Engine::Webkit => builder,
+        Engine::Chromium | Engine::Webkit | Engine::Safari => builder,
     }
 }
 
@@ -91,6 +91,6 @@ fn driver_binary(engine: Engine) -> Option<&'static str> {
     match engine {
         Engine::Chromium => Some("chromedriver"),
         Engine::Firefox => Some("geckodriver"),
-        Engine::Webkit => None,
+        Engine::Webkit | Engine::Safari => None,
     }
 }

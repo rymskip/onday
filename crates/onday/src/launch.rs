@@ -31,6 +31,64 @@ impl std::fmt::Display for Protocol {
     }
 }
 
+/// What a session can do beyond what every driver offers. A BiDi driver may
+/// implement only part of the protocol, so the protocol alone does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Coverage {
+    /// onday's runtime runs in a sandbox the page's scripts cannot reach or
+    /// disturb; otherwise it shares the page's globals.
+    pub sandbox: bool,
+    /// Live events report navigations as they start, commit or fail.
+    pub navigation_events: bool,
+    /// Requests arrive as live events, in flight included. Otherwise the page
+    /// records its own fetch and XHR calls and reports each once it settles.
+    pub live_network: bool,
+    /// `Page::route` can intercept requests.
+    pub interception: bool,
+    /// `Browser::new_context` isolates a context inside the one browser rather
+    /// than launching another.
+    pub user_contexts: bool,
+    /// `Browser::new_context` can open another context at all. Without user
+    /// contexts it launches another browser, which Safari, allowing one
+    /// automation session per machine, cannot.
+    pub extra_contexts: bool,
+    /// `ContextOptions::downloads_dir` decides where downloads go.
+    pub directed_downloads: bool,
+    /// A screenshot can take the whole scrollable document.
+    pub full_page_screenshots: bool,
+    /// `Page::add_virtual_authenticator` can attach a WebAuthn authenticator.
+    pub virtual_authenticators: bool,
+}
+
+impl Coverage {
+    pub(crate) fn of(engine: Engine, protocol: Protocol) -> Coverage {
+        // WebKit's BiDi has no sandboxes, network events or interception, no user
+        // contexts and no download behaviour. Its driver accepts a subscription to
+        // network events and then sends none.
+        let full_bidi = match (protocol, engine) {
+            (Protocol::Bidi, Engine::Chromium | Engine::Firefox) => true,
+            (Protocol::Bidi, Engine::Webkit | Engine::Safari) | (Protocol::Classic, _) => false,
+        };
+        Coverage {
+            sandbox: full_bidi,
+            navigation_events: protocol == Protocol::Bidi,
+            live_network: full_bidi,
+            interception: full_bidi,
+            user_contexts: full_bidi,
+            extra_contexts: match engine {
+                Engine::Chromium | Engine::Firefox | Engine::Webkit => true,
+                Engine::Safari => false,
+            },
+            directed_downloads: full_bidi,
+            full_page_screenshots: protocol == Protocol::Bidi,
+            virtual_authenticators: match engine {
+                Engine::Chromium | Engine::Firefox | Engine::Safari => true,
+                Engine::Webkit => false,
+            },
+        }
+    }
+}
+
 /// What the driver does with a dialog no command expected (W3C `unhandledPromptBehavior`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptBehavior {

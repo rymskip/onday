@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
+use crate::launch::Coverage;
 use crate::proto::{
     BeforeRequestSentEvent, FetchErrorEvent, LogEntryEvent, NavigationStartedEvent,
     ResponseCompletedEvent, WireHeader,
@@ -392,7 +393,19 @@ impl PageEvents {
         phase: LoadPhase,
     ) {
         self.navigation.send_if_modified(|state| {
-            let newest = id.is_none() || state.id.as_ref() == id;
+            // WebKit aborts the document a scheduled navigation replaces without
+            // naming a navigation, after the replacement has started.
+            let newest = match (id, phase) {
+                (Some(id), _) => state.id.as_ref() == Some(id),
+                (None, LoadPhase::Failed) => state.url == url,
+                (
+                    None,
+                    LoadPhase::Started
+                    | LoadPhase::Committed
+                    | LoadPhase::DomContentLoaded
+                    | LoadPhase::Loaded,
+                ) => true,
+            };
             let advances = match phase {
                 LoadPhase::Failed => state.phase == LoadPhase::Started,
                 // Firefox labels the replaced document's events with its successor's id,
@@ -438,7 +451,10 @@ struct HubState {
 }
 
 impl EventHub {
-    pub(crate) async fn start(channel: BidiChannel) -> anyhow::Result<Arc<EventHub>> {
+    pub(crate) async fn start(
+        channel: BidiChannel,
+        coverage: Coverage,
+    ) -> anyhow::Result<Arc<EventHub>> {
         use anyhow::Context as _;
         let bidi = channel.raw().clone();
         let hub = Arc::new(EventHub {
@@ -477,25 +493,27 @@ impl EventHub {
             // Firefox has no such event; it reports a replaced navigation as navigationFailed.
             tracing::debug!("the browser has no {}: {error}", NavigationAborted::METHOD);
         }
-        // One ordered stream, so a response cannot be handled before the request it answers.
-        tasks.push(spawn_raw_stream(
-            &hub,
-            bidi.subscribe_raw(),
-            |hub, event| {
-                hub.on_network(event);
-            },
-        ));
-        bidi.session()
-            .subscribe_many(
-                [
-                    BeforeRequestSentEvent::METHOD,
-                    ResponseCompletedEvent::METHOD,
-                    FetchErrorEvent::METHOD,
-                ]
-                .map(String::from),
-            )
-            .await
-            .context("subscribe network events")?;
+        if coverage.live_network {
+            // One ordered stream, so a response cannot be handled before the request it answers.
+            tasks.push(spawn_raw_stream(
+                &hub,
+                bidi.subscribe_raw(),
+                |hub, event| {
+                    hub.on_network(event);
+                },
+            ));
+            bidi.session()
+                .subscribe_many(
+                    [
+                        BeforeRequestSentEvent::METHOD,
+                        ResponseCompletedEvent::METHOD,
+                        FetchErrorEvent::METHOD,
+                    ]
+                    .map(String::from),
+                )
+                .await
+                .context("subscribe network events")?;
+        }
         // One ordered stream, so a dialog's closing cannot be handled before its
         // opening and leave a closed dialog on record.
         tasks.push(spawn_raw_stream(

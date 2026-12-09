@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use thirtyfour::bidi::events::{
     FragmentNavigated, NavigationAborted, NavigationCommitted, NavigationFailed,
@@ -61,21 +61,32 @@ impl NavigationWatch {
     }
 
     /// After a navigate command to `url` failed: the navigation that started
-    /// while it was in flight, which is what aborted it, if one did.
-    pub(crate) fn interruption(&mut self, url: &str) -> Option<NavigationInterrupted> {
-        while let Some(Some(event)) = self.events.next().now_or_never() {
-            let Some(observed) = self.observe(event) else {
-                continue;
-            };
-            if let (Step::Started, Some(started)) = (&observed.step, &observed.url)
-                && started != url
-            {
-                return Some(NavigationInterrupted {
-                    by: Some(started.clone()),
-                });
+    /// while it was in flight, which is what aborted it, if one did. A driver
+    /// that answers the command before it reports that navigation gets `grace`
+    /// to report it.
+    pub(crate) async fn interruption(
+        &mut self,
+        url: &str,
+        grace: Duration,
+    ) -> Option<NavigationInterrupted> {
+        // Nothing reported within the grace is no interruption.
+        tokio::time::timeout(grace, async {
+            while let Some(event) = self.events.next().await {
+                let Some(observed) = self.observe(event) else {
+                    continue;
+                };
+                if let (Step::Started, Some(started)) = (&observed.step, &observed.url)
+                    && started != url
+                {
+                    return Some(NavigationInterrupted {
+                        by: Some(started.clone()),
+                    });
+                }
             }
-        }
-        None
+            None
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Wait until navigation `ours` commits its document, or moves within the

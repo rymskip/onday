@@ -34,14 +34,14 @@ use crate::session::{Session, SessionDir};
 use crate::tabs::{Tabs, line};
 
 const INSTRUCTIONS: &str = "Browser automation through onday (WebDriver BiDi, WebDriver Classic fallback).
-- This server process is one session with its own browser, profile and logs under the session directory (see browser_status), created by the first browser tool. Other sessions in the same directory are independent.
-- browser_launch switches engine (chromium, firefox, webkit) at any time, and with profile_from starts the browser from a copy of another session's profile; other tools launch the default engine on first use.
+- This server process is one session with its own browser, profile and logs under the session directory (see browser_status), created by the first browser tool. Other sessions in the same directory are independent. WebKit and Safari keep no profile.
+- browser_launch switches engine (chromium, firefox, webkit, safari) at any time, and with profile_from starts a Chromium or Firefox browser from a copy of another session's profile; other tools launch the default engine on first use.
 - Target elements with a ref from browser_snapshot (e.g. \"e12\") or a selector: CSS, text=…, role=button[name=\"Save\"], testid=…, label=…, chained with >>.
 - Iframes, same- or cross-origin, appear in the snapshot under their iframe entry, with refs like \"f1e3\". A selector enters a frame when a >> step follows one: iframe[title=\"Editor\"] >> testid=save. Without that step a selector only searches the top document.
 - Actions auto-wait for the element to be visible, stable, enabled and unobscured, then use real pointer and key input.
 - Mutating tools answer with the page URL, any open dialog (\"Modal state\"), new console messages and a fresh snapshot.
 - Console and network logs stream into the session's logs/ directory.
-- browser_tabs with action new and a container opens a tab in a named container: a context with its own cookies and storage, made the first time it is named. Tabs are listed with their container and selected by their listed number.
+- browser_tabs with action new and a container opens a tab in a named container: a context with its own cookies and storage, made the first time it is named. Safari, with one automation session per machine, has no containers. Tabs are listed with their container and selected by their listed number.
 - If the browser closes or crashes outside onday, the next tool fails fast and releases it. The session, its directory and profile stay; retrying the tool launches a new browser with the same settings. browser_status reports the browser's health.";
 
 struct Running {
@@ -106,8 +106,8 @@ impl OndayServer {
         let text = match self.release_if_gone().await {
             None => format!("{error:#}"),
             Some(settings) => {
-                let kept = if self.config.isolated {
-                    "keeps its directory and logs (its profile is throwaway, so cookies and logins do not carry over)"
+                let kept = if self.config.isolated || !settings.engine.takes_profile() {
+                    "keeps its directory and logs (its browser kept no profile, so cookies and logins do not carry over)"
                 } else {
                     "keeps its directory, logs and browser profile, so cookies and logins carry over"
                 };
@@ -196,7 +196,7 @@ impl OndayServer {
             (None, Some(path)) => DriverSource::Binary(path),
             (None, None) => DriverSource::Managed,
         };
-        if !self.config.isolated {
+        if !self.config.isolated && engine.takes_profile() {
             let profile = dir.profile(engine);
             std::fs::create_dir_all(&profile)
                 .with_context(|| format!("create {}", profile.display()))?;
@@ -206,7 +206,10 @@ impl OndayServer {
         let context_options = ContextOptions {
             viewport: Some(settings.viewport),
             dialog_policy: DialogPolicy::Leave,
-            downloads_dir: Some(dir.downloads()),
+            downloads_dir: browser
+                .coverage()
+                .directed_downloads
+                .then(|| dir.downloads()),
             ..ContextOptions::default()
         };
         let context = browser.default_context(context_options.clone()).await?;
@@ -380,7 +383,7 @@ impl OndayServer {
 impl OndayServer {
     #[tool(
         name = "browser_launch",
-        description = "Start the browser, or restart it with another engine (chromium, firefox, webkit) or from another session's profile, without restarting the server. Closes the running browser and its tabs."
+        description = "Start the browser, or restart it with another engine (chromium, firefox, webkit, safari) or, for Chromium and Firefox, from another session's profile, without restarting the server. Closes the running browser and its tabs."
     )]
     async fn browser_launch(
         &self,
@@ -395,18 +398,12 @@ impl OndayServer {
                 None => None,
             };
             let mut state = self.state.lock().await;
-            if let Some(running) = state.running.take() {
-                running
-                    .browser
-                    .close()
-                    .await
-                    .context("close the running browser")?;
-            }
             let current = state.settings.clone();
             let engine = match params.engine {
                 Some(EngineParam::Chromium) => Engine::Chromium,
                 Some(EngineParam::Firefox) => Engine::Firefox,
                 Some(EngineParam::Webkit) => Engine::Webkit,
+                Some(EngineParam::Safari) => Engine::Safari,
                 None => current.engine,
             };
             let settings = LaunchSettings {
@@ -423,6 +420,16 @@ impl OndayServer {
                 },
                 classic: params.classic.unwrap_or(current.classic),
             };
+            if profile_source.is_some() && !engine.takes_profile() {
+                bail!("{engine} keeps no profile to start from another session's");
+            }
+            if let Some(running) = state.running.take() {
+                running
+                    .browser
+                    .close()
+                    .await
+                    .context("close the running browser")?;
+            }
             if let Some(source) = &profile_source {
                 let dir = self.session.dir().await?;
                 source.replace(engine, &dir.profile(engine))?;
