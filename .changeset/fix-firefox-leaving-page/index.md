@@ -10,3 +10,4 @@ In commit order.
 | 2026-12-09 12:06 | 1fa1e34 | [build(deps): move serde off the yanked 1.0.229](2026-12-09-1206-serde-off-yanked.md) | none |
 | 2026-12-09 14:36 | 9650854 | [fix(input)!: land pointer input in a Firefox frame where a person's would, over BiDi only](2026-12-09-1436-firefox-frame-input.md) | 1f060d1 (2026-09-17) |
 | 2026-12-09 16:16 | 389d281 | [feat(engine)!: drive WebKit through minidriver over its BiDi, with Safari opt-in](2026-12-09-1616-webkit-minidriver.md) | none |
+| 2026-12-09 17:54 | 5648e8f | [fix(page): wait out a Classic navigation's departure under the none page-load strategy](2026-12-09-1754-classic-none-departure.md) | 389d281 (2026-12-09) |
