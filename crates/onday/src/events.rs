@@ -89,6 +89,12 @@ pub struct NetworkEntry {
     /// What started the request, as the browser names it (`fetch`,
     /// `xmlhttprequest`, `script`, `img`, ...); `None` when it does not say.
     pub initiator_type: Option<String>,
+    /// Failed after the document that made it had begun to leave. WebKit
+    /// cancels such requests with the message it gives any failure, so only
+    /// the in-page capture can tell; live events name the cancellation in
+    /// `error` instead (`net::ERR_ABORTED`, `NS_BINDING_ABORTED`).
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 impl NetworkEntry {
@@ -217,18 +223,24 @@ impl PageEvents {
         stack: Vec<String>,
     ) {
         let leaving = self.navigation.borrow().phase == LoadPhase::Started;
+        self.push_console_message(ConsoleMessage {
+            seq: 0,
+            level,
+            text,
+            timestamp,
+            location: stack.first().cloned(),
+            stack,
+            leaving,
+        });
+    }
+
+    /// Record `message` as the page's next, whose `leaving` its source decided:
+    /// the capture script knows it from the document that logged it.
+    pub(crate) fn push_console_message(&self, mut message: ConsoleMessage) {
         let message = {
             let mut history = self.lock_history();
             history.next_console = history.next_console.saturating_add(1);
-            let message = ConsoleMessage {
-                seq: history.next_console,
-                level,
-                text,
-                timestamp,
-                location: stack.first().cloned(),
-                stack,
-                leaving,
-            };
+            message.seq = history.next_console;
             history.console.push_back(message.clone());
             if history.console.len() > CONSOLE_CAP {
                 history.console.pop_front();
@@ -272,6 +284,7 @@ impl PageEvents {
             request_headers: headers,
             response_headers: Vec::new(),
             initiator_type,
+            leaving: false,
         });
         if history.network.len() > NETWORK_CAP {
             history.network.pop_front();

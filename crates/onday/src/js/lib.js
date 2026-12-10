@@ -1367,6 +1367,19 @@
             try { sessionStorage.setItem(kind === 'console' ? '__ondayConsole' : '__ondayNetwork', JSON.stringify(buffer)); } catch (e) { /* quota or privacy mode */ }
         };
         window.__ondayBuffers = buffers;
+        // A leaving document fails its requests between `beforeunload` and
+        // `pagehide`, in WebKit with the message any failure gets. Marked only at
+        // `pagehide`, so a navigation the page cancels marks nothing.
+        let leavingSince = null;
+        window.addEventListener('beforeunload', () => { leavingSince = Date.now(); }, true);
+        window.addEventListener('pagehide', () => {
+            if (leavingSince === null) return;
+            for (const entry of buffers.console) if (entry.time >= leavingSince) entry.leaving = true;
+            for (const entry of buffers.network) {
+                if (entry.error !== null && entry.time + entry.durationMs >= leavingSince) entry.leaving = true;
+            }
+            window.__ondayPersist();
+        }, true);
         window.__ondayPersist = () => {
             try {
                 sessionStorage.setItem('__ondayConsole', JSON.stringify(buffers.console));

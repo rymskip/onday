@@ -1516,6 +1516,49 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
             }
             (Engine::Chromium | Engine::Webkit | Engine::Safari, None) => {}
         }
+        // A port just released refuses the connection; a low one such as 9 is
+        // blocked by Firefox before any request exists.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .context("bind a port to release")?
+            .local_addr()
+            .context("released port")?
+            .port();
+        page.evaluate::<bool>(&format!(
+            "fetch('http://127.0.0.1:{closed}/refused').then(() => true, () => true)"
+        ))
+        .await?;
+        let settled = onday::poll_until(
+            || async {
+                page.network_requests(0).await.is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .any(|entry| entry.url.ends_with("/refused") && entry.error.is_some())
+                })
+            },
+            Duration::from_secs(5),
+            onday::Backoff::FAST,
+        )
+        .await;
+        let requests = page.network_requests(0).await?;
+        ensure!(settled, "the refused request never settled: {requests:?}");
+        let refused = requests
+            .iter()
+            .find(|entry| entry.url.ends_with("/refused"))
+            .context("the refused request is recorded")?;
+        ensure!(
+            !refused.leaving,
+            "a request the landed page made failed on its own: {refused:?}"
+        );
+        if !browser.coverage().live_network {
+            let cancelled = requests
+                .iter()
+                .find(|entry| entry.url.ends_with("/api/slow"))
+                .with_context(|| format!("the cancelled request is recorded: {requests:?}"))?;
+            ensure!(
+                cancelled.error.is_some() && cancelled.leaving,
+                "the leaving page's cancelled request: {cancelled:?}"
+            );
+        }
         Ok(())
     }
     .await;
@@ -1689,6 +1732,18 @@ async fn firefox_marks_what_a_leaving_page_logs() -> Result<()> {
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_marks_what_a_leaving_page_logs() -> Result<()> {
     messages_of_a_leaving_page(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+async fn webkit_marks_what_a_leaving_page_cancelled() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_marks_what_a_leaving_page_cancelled() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Safari).await
 }
 
 /// A drop zone taller than the box that scrolls it settles once scrolled into

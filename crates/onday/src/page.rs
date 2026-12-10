@@ -401,6 +401,8 @@ struct CapturedConsole {
     level: String,
     text: String,
     time: u64,
+    #[serde(default)]
+    leaving: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,6 +414,8 @@ struct CapturedRequest {
     error: Option<String>,
     duration_ms: u64,
     time: u64,
+    #[serde(default)]
+    leaving: bool,
 }
 
 impl Page {
@@ -2267,9 +2271,15 @@ impl Page {
             .await
             .context("drain the page's console and network capture")?;
         for message in drained.console {
-            self.inner
-                .events
-                .push_console(message.level, message.text, message.time, Vec::new());
+            self.inner.events.push_console_message(ConsoleMessage {
+                seq: 0,
+                level: message.level,
+                text: message.text,
+                timestamp: message.time,
+                location: None,
+                stack: Vec::new(),
+                leaving: message.leaving,
+            });
         }
         for request in drained.network {
             self.inner.events.push_network(NetworkEntry {
@@ -2287,6 +2297,7 @@ impl Page {
                 request_headers: Vec::new(),
                 response_headers: Vec::new(),
                 initiator_type: None,
+                leaving: request.leaving,
             });
         }
         Ok(())
