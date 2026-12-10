@@ -38,6 +38,7 @@ mod mapper;
 mod navigation;
 mod proto;
 mod pump;
+mod safari;
 mod shot;
 mod snapshot;
 mod typing;

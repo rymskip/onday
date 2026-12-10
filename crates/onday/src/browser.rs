@@ -31,6 +31,15 @@ pub(crate) struct Session {
     /// The Classic window commands currently target; held for a page operation.
     pub(crate) classic_window: tokio::sync::Mutex<Option<WindowHandle>>,
     endpoint: Endpoint,
+    after_quit: AfterQuit,
+}
+
+/// What is left running once the driver has ended the session.
+enum AfterQuit {
+    /// The driver quits the browser with the session.
+    Nothing,
+    /// safaridriver closes the session's windows and leaves its Safari running.
+    AutomationSafari,
 }
 
 impl Session {
@@ -46,6 +55,13 @@ impl Session {
             Endpoint::Spawned(process) => WebDriver::new(process.url.as_str(), caps.clone())
                 .await
                 .with_context(|| format!("start a session at {}", process.url))?,
+        };
+        let after_quit = match (engine, &endpoint) {
+            (Engine::Safari, Endpoint::Managed(_) | Endpoint::Spawned(_)) => {
+                AfterQuit::AutomationSafari
+            }
+            (Engine::Safari, Endpoint::Url(_))
+            | (Engine::Chromium | Engine::Firefox | Engine::Webkit, _) => AfterQuit::Nothing,
         };
         let liveness = Liveness::new(driver.clone());
         let offered = driver
@@ -108,6 +124,7 @@ impl Session {
             liveness,
             classic_window: tokio::sync::Mutex::new(Some(window)),
             endpoint,
+            after_quit,
         })
     }
 
@@ -119,8 +136,9 @@ impl Session {
         }
     }
 
-    /// End the session, then stop a driver process onday spawned for it. A browser
-    /// that is already gone only has its driver released.
+    /// End the session, then stop a driver process onday spawned for it and a
+    /// Safari the driver left running. A browser that is already gone only has
+    /// its driver released.
     pub(crate) async fn quit(&self) -> Result<()> {
         let quit = match self.liveness.gone() {
             Some(reason) => self.release(&reason),
@@ -148,7 +166,17 @@ impl Session {
                 child.wait().await.context("reap the driver process")?;
             }
         }
-        quit
+        let left = match self.after_quit {
+            AfterQuit::Nothing => Ok(()),
+            AfterQuit::AutomationSafari => crate::safari::quit_automation_instance().await,
+        };
+        match (quit, left) {
+            (Err(error), Err(left)) => {
+                tracing::warn!("quitting the automation Safari failed too: {left:#}");
+                Err(error)
+            }
+            (quit, left) => quit.and(left),
+        }
     }
 
     async fn end_session(&self) -> Result<()> {
@@ -325,7 +353,8 @@ impl Browser {
         }
     }
 
-    /// End the session and stop any driver onday started.
+    /// End the session and stop any driver onday started, and the Safari a local
+    /// safaridriver launched for it.
     pub async fn close(&self) -> Result<()> {
         self.inner.primary.quit().await
     }

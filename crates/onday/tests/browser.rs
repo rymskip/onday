@@ -1834,6 +1834,43 @@ async fn firefox_answers_a_passkey_ceremony() -> Result<()> {
     passkey_ceremony(Engine::Firefox).await
 }
 
+/// Ending a Safari session leaves the Safari safaridriver launched running and
+/// paired with it, so closing the browser quits that Safari too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_quits_when_closed() -> Result<()> {
+    install_tracing();
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    ensure!(
+        automation_safari_running()?,
+        "no Safari running for automation while the session is open"
+    );
+    browser.close().await?;
+    ensure!(
+        !automation_safari_running()?,
+        "the Safari launched for automation was still running after close"
+    );
+    Ok(())
+}
+
+fn automation_safari_running() -> Result<bool> {
+    let listing = std::process::Command::new("ps")
+        .args(["-axo", "args="])
+        .output()
+        .context("list processes")?;
+    ensure!(listing.status.success(), "ps failed: {}", listing.status);
+    Ok(String::from_utf8(listing.stdout)
+        .context("read the process list")?
+        .lines()
+        .any(|args| {
+            let mut words = args.split_whitespace();
+            words
+                .next()
+                .is_some_and(|executable| executable.ends_with("/Safari.app/Contents/MacOS/Safari"))
+                && words.any(|word| word == "--automation")
+        }))
+}
+
 /// Safari's driver takes a virtual authenticator and then lets every ceremony
 /// time out, so attaching one is refused rather than left to hang.
 #[tokio::test(flavor = "multi_thread")]

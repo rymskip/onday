@@ -49,7 +49,9 @@ silently skipped.
 - `Engine::Safari` drives the installed Safari through `/usr/bin/safaridriver`, over
   Classic, after "Allow remote automation" is turned on in Safari's Develop settings.
   Safari allows one automation session per machine, so a second browser or context is
-  refused, and it takes no headless mode, executable, arguments or profile. Its input can
+  refused. Closing the browser quits the Safari safaridriver launched for automation,
+  which ending the session alone leaves running and paired; a Safari of your own is left
+  open. It takes no headless mode, executable, arguments or profile. Its input can
   go astray while another app takes the foreground.
 
 ## Library
