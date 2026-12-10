@@ -648,6 +648,19 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         remote_shot.starts_with(b"\x89PNG"),
         "cross-origin element shot is not a PNG"
     );
+    // Acting in a cross-origin frame leaves the page around it alone; WebKit
+    // logs any reach for it as the page's error.
+    let reached: Vec<String> = page
+        .console_messages(0)
+        .await?
+        .into_iter()
+        .filter(|message| message.text.starts_with("Blocked a frame"))
+        .map(|message| message.text)
+        .collect();
+    ensure!(
+        reached.is_empty(),
+        "acting in the cross-origin frame reached for the page: {reached:?}"
+    );
     expect(&frame_status).to_have_text("component 2").await?;
 
     let shot = canvas

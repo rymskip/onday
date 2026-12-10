@@ -809,7 +809,11 @@
                 const x = locksScroll(style.overflowX), y = locksScroll(style.overflowY);
                 if (x || y) held.push({ box, x, y, left: box.scrollLeft, top: box.scrollTop });
             }
-            // Null across an origin boundary: that page's own pass guards it.
+            // A page across an origin boundary is guarded by its own pass. WebKit
+            // logs reading `frameElement` there as the page's error, so the
+            // parent's origin is checked first where the browser lists it.
+            const ancestors = view.location.ancestorOrigins;
+            if (ancestors && ancestors.length && ancestors[0] !== view.location.origin) break;
             node = view.frameElement;
         }
         return held;
