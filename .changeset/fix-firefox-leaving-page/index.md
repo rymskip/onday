@@ -19,3 +19,4 @@ In commit order.
 | 2026-12-10 07:18 | 39d5f06 | [fix(page): grow a Firefox window that shows less than its viewport](2026-12-10-0718-window-fit.md) | 9650854 (2026-12-09) |
 | 2026-12-10 07:43 | d385bb4 | [fix(locator): leave the page's clipped boxes alone when scrolling inside a frame](2026-12-10-0743-frame-clip.md) | 0101a06 (2026-11-19) |
 | 2026-12-10 08:17 | 03615a2 | [fix(capture): record the response headers of the requests a page captures itself](2026-12-10-0817-captured-headers.md) | e8050d3 (2026-09-12) |
+| 2026-12-10 08:24 | 2b2c1bd | [refactor(launch)!: drop the option that forced Chromium onto WebDriver Classic](2026-12-10-0824-no-forced-classic.md) | e8050d3 (2026-09-12) |
