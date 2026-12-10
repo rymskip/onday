@@ -15,3 +15,4 @@ In commit order.
 | 2026-12-09 19:07 | fd51281 | [fix(capture): mark the requests and messages a leaving document captured](2026-12-09-1907-captured-leaving-requests.md) | d6d54b8 (2026-12-09) |
 | 2026-12-09 21:26 | 16dcfb3 | [fix(engine): find the newest unpacked WebKit build when no minidriver is given](2026-12-09-2126-cached-minidriver.md) | 389d281 (2026-12-09) |
 | 2026-12-10 07:17 | 235a309 | [fix(locator): click a field again when the page takes its focus back](2026-12-10-0717-stolen-focus.md) | 4f4099b (2026-10-21) |
+| 2026-12-10 07:18 | 8b1f09d | [test(browser): show WebKit refusing preload scripts in a frame sandboxed without scripts](2026-12-10-0718-sealed-frame.md) | 389d281 (2026-12-09) |
