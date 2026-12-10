@@ -13,3 +13,4 @@ In commit order.
 | 2026-12-09 17:54 | 5648e8f | [fix(page): wait out a Classic navigation's departure under the none page-load strategy](2026-12-09-1754-classic-none-departure.md) | 389d281 (2026-12-09) |
 | 2026-12-09 18:51 | 6383bca | [fix(webauthn): refuse a virtual authenticator on Safari, which answers no ceremony with one](2026-12-09-1851-safari-refuses-authenticators.md) | 389d281 (2026-12-09) |
 | 2026-12-09 19:07 | fd51281 | [fix(capture): mark the requests and messages a leaving document captured](2026-12-09-1907-captured-leaving-requests.md) | d6d54b8 (2026-12-09) |
+| 2026-12-09 21:26 | 16dcfb3 | [fix(engine): find the newest unpacked WebKit build when no minidriver is given](2026-12-09-2126-cached-minidriver.md) | 389d281 (2026-12-09) |
