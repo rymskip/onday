@@ -24,3 +24,4 @@ In commit order.
 | 2026-12-10 14:02 | c0e4d3e | [fix(input): bring a Firefox tab forward before pointer input it would miss](2026-12-10-1402-tab-in-front.md) | 9650854 (2026-12-09) |
 | 2026-12-10 14:08 | c83b2fd | [fix(locator): stop the scroll guard at a cross-origin parent before WebKit logs it](2026-12-10-1408-cross-origin-walk.md) | d385bb4 (2026-12-10) |
 | 2026-12-10 14:31 | 592aa9c | [fix(cookie): keep a cookie to one host on WebKit, where a set domain covers subdomains](2026-12-10-1431-host-cookies.md) | e8050d3 (2026-09-12) |
+| 2026-12-10 17:12 | 4ec93b4 | [fix(capture): install the capture before a Classic call's own script runs](2026-12-10-1712-classic-capture-first.md) | 1f060d1 (2026-09-17) |
