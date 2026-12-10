@@ -3,8 +3,8 @@
 //! Needs real browsers, so the tests are ignored by default:
 //! `cargo test -p onday --test browser -- --ignored`. Browser binaries come from
 //! `ONDAY_CHROMIUM_EXECUTABLE` / `ONDAY_FIREFOX_EXECUTABLE` when the driver cannot
-//! discover them. WebKit on macOS needs `ONDAY_WEBKIT_DRIVER`, the minidriver of a
-//! WebKit build archive.
+//! discover them. WebKit on macOS needs a WebKit build archive's minidriver, from
+//! `ONDAY_WEBKIT_DRIVER` or the newest build unpacked in the drivers directory.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -1339,7 +1339,7 @@ async fn firefox_over_bidi() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_over_bidi() -> Result<()> {
     scenario(Engine::Webkit, ProtocolPreference::Auto).await
 }
@@ -1347,7 +1347,7 @@ async fn webkit_over_bidi() -> Result<()> {
 /// Each WebKit session launches a browser of its own, so two run side by side
 /// and neither sees the other's storage.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_runs_side_by_side() -> Result<()> {
     install_tracing();
     let base = serve().await?;
@@ -1389,7 +1389,7 @@ async fn webkit_runs_side_by_side() -> Result<()> {
 /// The engine's driver keeps downloads where it chooses, so a context asking
 /// for a downloads directory is refused rather than silently ignored.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_refuses_a_downloads_directory() -> Result<()> {
     install_tracing();
     let browser = Browser::launch(launch_options(Engine::Webkit, ProtocolPreference::Auto)).await?;
@@ -1735,7 +1735,7 @@ async fn chromium_marks_what_a_leaving_page_logs() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a WebKit build's minidriver (ONDAY_WEBKIT_DRIVER) or WebKitGTK; run with --ignored"]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_marks_what_a_leaving_page_cancelled() -> Result<()> {
     messages_of_a_leaving_page(Engine::Webkit).await
 }

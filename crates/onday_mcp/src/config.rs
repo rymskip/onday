@@ -68,8 +68,8 @@ pub struct Config {
     pub firefox_driver: Option<PathBuf>,
 
     /// minidriver from a WebKit build archive (https://webkit.org/build-archives/)
-    /// on macOS, where webkit needs it; WebKitWebDriver elsewhere, found on PATH
-    /// when unset.
+    /// on macOS, the newest unpacked in onday's drivers directory when unset;
+    /// WebKitWebDriver elsewhere, found on PATH when unset.
     #[arg(long, env = "ONDAY_WEBKIT_DRIVER")]
     pub webkit_driver: Option<PathBuf>,
 

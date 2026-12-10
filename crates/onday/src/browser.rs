@@ -347,11 +347,16 @@ async fn endpoint_for(options: &LaunchOptions) -> Result<Endpoint> {
         Engine::Webkit => {
             let binary = match &options.driver {
                 DriverSource::Binary(path) => path.clone(),
-                DriverSource::Managed | DriverSource::Remote(_) if cfg!(target_os = "macos") => bail!(
-                    "webkit on macOS runs minidriver from a WebKit build: download one from \
-                     https://webkit.org/build-archives/ and pass the path of its Release/minidriver, \
-                     or use the safari engine"
-                ),
+                DriverSource::Managed | DriverSource::Remote(_) if cfg!(target_os = "macos") => {
+                    crate::install::cached_minidriver()?.with_context(|| {
+                        format!(
+                            "webkit on macOS runs minidriver from a WebKit build: download one from \
+                             https://webkit.org/build-archives/ and unpack it in {} as webkit-<build>, \
+                             pass the path of its Release/minidriver, or use the safari engine",
+                            crate::install::drivers_dir().display()
+                        )
+                    })?
+                }
                 DriverSource::Managed | DriverSource::Remote(_) => find_on_path("WebKitWebDriver").context(
                     "webkit needs WebKitWebDriver (install WebKitGTK's webdriver package or pass a driver path)",
                 )?,

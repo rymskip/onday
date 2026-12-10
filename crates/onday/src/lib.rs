@@ -50,7 +50,7 @@ pub use engine::Engine;
 pub use events::{ConsoleMessage, Dialog, DialogPolicy, Header, NetworkEntry};
 pub use expect::{LocatorAssertions, PageAssertions, expect, expect_page};
 pub use hooks::{AppHooks, DefaultHooks};
-pub use install::{cached_drivers, drivers_dir, install_driver};
+pub use install::{cached_drivers, cached_minidriver, drivers_dir, install_driver};
 pub use launch::{
     Coverage, DriverSource, LaunchOptions, PageLoadStrategy, PromptBehavior, Protocol,
     ProtocolPreference,

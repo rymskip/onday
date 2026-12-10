@@ -40,7 +40,8 @@ silently skipped.
 - `Engine::Webkit` runs on macOS through `minidriver`, the WebDriver server in WebKit's
   own tree. It starts a fresh MiniBrowser per session, with storage kept in memory, so any
   number of them run side by side. Download a build from
-  <https://webkit.org/build-archives/> and pass its `Release/minidriver` as
+  <https://webkit.org/build-archives/> and unpack it in onday's drivers directory as
+  `webkit-<build>`, where onday finds the newest, or pass its `Release/minidriver` as
   `DriverSource::Binary`; its BiDi needs macOS 26. Elsewhere it runs WebKitGTK's
   `WebKitWebDriver` and `MiniBrowser`.
 - `Engine::Safari` drives the installed Safari through `/usr/bin/safaridriver`, over
@@ -149,6 +150,6 @@ ONDAY_WEBKIT_DRIVER=/path/to/Release/minidriver \
   cargo test -p onday --test browser -- --ignored   # real browsers, BiDi and Classic
 ```
 
-The `webkit_` tests need `ONDAY_WEBKIT_DRIVER` (or WebKitGTK), and `safari_over_classic`
+The `webkit_` tests need a WebKit build in the drivers directory, `ONDAY_WEBKIT_DRIVER` or WebKitGTK, and `safari_over_classic`
 needs Safari's remote automation turned on; skip them with `--skip webkit_ --skip safari_`.
 Run `safari_over_classic` on its own, as the other tests' windows take the foreground.
