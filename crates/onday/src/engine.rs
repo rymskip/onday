@@ -52,6 +52,16 @@ impl Engine {
         }
     }
 
+    /// Whether mouse input is synthesized at the browser window and hit-tested
+    /// there, as onday sets Firefox up, so a point the window's content area
+    /// does not hold reaches nothing, whatever viewport the page emulates.
+    pub(crate) fn hit_tests_input_at_the_window(self) -> bool {
+        match self {
+            Engine::Firefox => true,
+            Engine::Chromium | Engine::Webkit | Engine::Safari => false,
+        }
+    }
+
     /// Whether the browser starts a navigation a document asks for while it is
     /// still loading only after that document's load, as WebKit's navigation
     /// scheduler does, rather than at once.

@@ -99,6 +99,15 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/restart" => ("200 OK", "text/html; charset=utf-8", RESTART.to_string()),
                 "/reveal" => ("200 OK", "text/html; charset=utf-8", REVEAL.to_string()),
                 "/locked" => ("200 OK", "text/html; charset=utf-8", LOCKED.to_string()),
+                "/bottom" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Bottom</title><body style=\"margin: 0\">\
+                     <button id=\"bottom\" style=\"position: fixed; left: 20px; bottom: 2px; \
+                     height: 24px\" onclick=\"this.textContent = 'pressed'\">Bottom</button>\
+                     <script>window.__appReady = true;</script>"
+                        .to_string(),
+                ),
                 // Its fields load from a site no other fixture uses, so their frames
                 // start a process of their own, as a payment form's do.
                 "/cards" => (
@@ -786,6 +795,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     click_into_a_frame_that_restarts_its_document(&page, base).await?;
     click_an_item_of_a_menu_scrolling_closes(&page, base).await?;
     clicks_never_shift_what_a_person_cannot_scroll(&page, base).await?;
+    clicks_reach_the_viewport_bottom(browser, base).await?;
     type_into_an_input_low_in_a_fixed_dialog(&page, base).await?;
     if coverage.sandbox {
         inspect_runs_under_pristine_globals(&page, base).await?;
@@ -1919,6 +1929,38 @@ async fn clicks_never_shift_what_a_person_cannot_scroll(page: &Page, base: &str)
         .to_have_text("clicked 1")
         .await?;
     page.goto(base, WaitUntil::Load).await?;
+    Ok(())
+}
+
+/// A click reaches the bottom edge of a viewport the context emulates at the
+/// window's own size. The window's size counts its toolbars, so Firefox lays
+/// that viewport out taller than the window shows, and input past what the
+/// window shows is dropped without an error.
+async fn clicks_reach_the_viewport_bottom(browser: &Browser, base: &str) -> Result<()> {
+    if !browser.coverage().extra_contexts {
+        return Ok(());
+    }
+    let context = browser
+        .new_context(ContextOptions {
+            viewport: Some((1280, 900)),
+            ..ContextOptions::default()
+        })
+        .await?;
+    let page = context.page().await?;
+    page.goto(&format!("{base}/bottom"), WaitUntil::Ready)
+        .await?;
+    page.locator("#bottom")
+        .click_with(ClickOptions {
+            timeout: Some(Duration::from_secs(5)),
+            ..ClickOptions::default()
+        })
+        .await?;
+    expect(&page.locator("#bottom"))
+        .with_timeout(Duration::from_secs(2))
+        .to_have_text("pressed")
+        .await
+        .context("a click on the viewport's bottom edge reached nothing")?;
+    context.close().await?;
     Ok(())
 }
 

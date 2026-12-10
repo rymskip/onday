@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -44,6 +44,25 @@ use crate::shot::{PixelEdges, crop};
 
 /// Default budget for actions and waits.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The window's outer size, its layout viewport, and how much of that
+/// viewport sits inside the window on screen, all in CSS pixels.
+#[derive(Deserialize)]
+struct WindowFit {
+    layout: (u32, u32),
+    outer: (u32, u32),
+    shown: (u32, u32),
+}
+
+impl WindowFit {
+    /// How far the window falls short of showing its viewport on each axis.
+    fn shortfall(&self) -> (u32, u32) {
+        (
+            self.layout.0.saturating_sub(self.shown.0),
+            self.layout.1.saturating_sub(self.shown.1),
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageTarget {
@@ -436,8 +455,12 @@ impl Page {
                 closed: AtomicBool::new(false),
             }),
         };
-        if let Some((width, height)) = page.context.options.viewport {
-            page.set_viewport(width, height).await?;
+        match page.context.options.viewport {
+            Some((width, height)) => page.set_viewport(width, height).await?,
+            None if page.context.browser.engine.hit_tests_input_at_the_window() => {
+                page.fit_window_to_layout().await?;
+            }
+            None => {}
         }
         Ok(page)
     }
@@ -2088,6 +2111,9 @@ impl Page {
                         device_pixel_ratio: None,
                     })
                     .await?;
+                if self.context.browser.engine.hit_tests_input_at_the_window() {
+                    self.fit_window_to_layout().await?;
+                }
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
@@ -2099,6 +2125,53 @@ impl Page {
             }
         }
         Ok(())
+    }
+
+    /// Grow the window until it shows the whole layout viewport. A Firefox
+    /// window can lay its page out taller than the part of it on screen, and
+    /// input synthesized at the window past what it shows reaches nothing,
+    /// dropped without an error.
+    async fn fit_window_to_layout(&self) -> Result<()> {
+        let before = self.window_fit().await?;
+        let (short_width, short_height) = before.shortfall();
+        if short_width == 0 && short_height == 0 {
+            return Ok(());
+        }
+        let width = before
+            .outer
+            .0
+            .checked_add(short_width)
+            .context("window width overflows")?;
+        let height = before
+            .outer
+            .1
+            .checked_add(short_height)
+            .context("window height overflows")?;
+        self.driver()
+            .set_window_rect(0, 0, width, height)
+            .await
+            .context("grow the window to show its whole viewport")?;
+        let after = self.window_fit().await?;
+        ensure!(
+            after.shortfall() == (0, 0),
+            "the window shows {:?} of its {:?} viewport after growing to {width}x{height}, likely \
+             held back by the screen; input past what it shows would reach nothing",
+            after.shown,
+            after.layout
+        );
+        Ok(())
+    }
+
+    async fn window_fit(&self) -> Result<WindowFit> {
+        self.inspect_with(
+            &Frame::top(),
+            "({ layout: [innerWidth, innerHeight], outer: [outerWidth, outerHeight], \
+              shown: [Math.floor(screenX + outerWidth - mozInnerScreenX), \
+                      Math.floor(screenY + outerHeight - mozInnerScreenY)] })",
+            Vec::new(),
+        )
+        .await
+        .context("measure what the window shows of its viewport")
     }
 
     /// The viewport's CSS size.
