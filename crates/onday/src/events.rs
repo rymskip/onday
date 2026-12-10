@@ -373,6 +373,11 @@ impl PageEvents {
         }
     }
 
+    /// Whether anyone holds a console or network receiver.
+    pub(crate) fn has_live_listeners(&self) -> bool {
+        self.console_tx.receiver_count() > 0 || self.network_tx.receiver_count() > 0
+    }
+
     pub(crate) fn dialog(&self) -> Option<Dialog> {
         self.dialog
             .lock()

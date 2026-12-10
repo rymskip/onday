@@ -37,6 +37,7 @@ mod frame;
 mod mapper;
 mod navigation;
 mod proto;
+mod pump;
 mod shot;
 mod snapshot;
 mod typing;

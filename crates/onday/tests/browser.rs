@@ -705,8 +705,31 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
             "a session without interception routed a request"
         );
     }
+    // A live receiver hears the request with no history read to drain it; a
+    // Classic page delivers only on reads.
+    let mut requests = page.on_network();
     page.locator("#fetch-btn").click().await?;
     status_is(&page, "data:real").await?;
+    if bidi {
+        let heard = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match requests.recv().await {
+                    Ok(entry) if entry.url.ends_with("/api/data") => return Ok(entry),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        bail!("the page stopped reporting its requests")
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|elapsed| anyhow::anyhow!("no live receiver heard /api/data: {elapsed}"))??;
+        ensure!(
+            heard.status == Some(200),
+            "the receiver heard /api/data answer {:?}",
+            heard.status
+        );
+    }
     // Through a wrapper, as a dev server's console forwarding does: the first
     // frame is the wrapper and the caller is further down the stack.
     page.evaluate::<bool>(

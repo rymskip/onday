@@ -19,6 +19,7 @@ use thirtyfour::bidi::{BidiError, BrowsingContextId, Empty};
 use thirtyfour::error::{WebDriverError, WebDriverErrorInner};
 use thirtyfour::{WebDriver, WebElement, WindowHandle};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
 use crate::context::{BrowserContext, ContextInner};
@@ -384,6 +385,16 @@ pub(crate) struct PageInner {
     devtools: OnceLock<bool>,
     timeout: Mutex<Duration>,
     closed: AtomicBool,
+    /// The task draining the page's capture to live receivers (see [`Page::pump_capture`]).
+    pump: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PageInner {
+    pub(crate) fn lock_pump(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.pump
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// A tab in a [`BrowserContext`](crate::BrowserContext).
@@ -457,6 +468,7 @@ impl Page {
                 devtools: OnceLock::new(),
                 timeout: Mutex::new(DEFAULT_TIMEOUT),
                 closed: AtomicBool::new(false),
+                pump: Mutex::new(None),
             }),
         };
         match page.context.options.viewport {
@@ -2328,18 +2340,23 @@ impl Page {
         Ok(self.inner.events.network_after(after))
     }
 
-    /// Live console messages over BiDi; Classic pages deliver on each history read.
+    /// Live console messages. Where the driver sends no network events the page
+    /// captures them itself: a BiDi page is drained every 200ms while anyone
+    /// listens, and a Classic page delivers on each history read.
     pub fn on_console(&self) -> broadcast::Receiver<ConsoleMessage> {
-        self.inner.events.console_tx.subscribe()
+        let receiver = self.inner.events.console_tx.subscribe();
+        self.pump_capture();
+        receiver
     }
 
-    /// Live settled requests where the driver sends network events
-    /// ([`Coverage::live_network`](crate::Coverage::live_network)); otherwise they arrive on each history read.
+    /// Live settled requests, delivered as [`Page::on_console`] delivers messages.
     pub fn on_network(&self) -> broadcast::Receiver<NetworkEntry> {
-        self.inner.events.network_tx.subscribe()
+        let receiver = self.inner.events.network_tx.subscribe();
+        self.pump_capture();
+        receiver
     }
 
-    async fn sync_capture(&self) -> Result<()> {
+    pub(crate) async fn sync_capture(&self) -> Result<()> {
         if self.context.session.coverage.live_network {
             return Ok(());
         }
