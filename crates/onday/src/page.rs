@@ -1672,6 +1672,26 @@ impl Page {
         }
     }
 
+    /// Bring the page's tab forward before input the window hit-tests, which
+    /// reaches only the tab the window shows. A tab onday knows is in front
+    /// stays as it is, so the window is not raised over a person's work.
+    async fn front_for_window_input(&self) -> Result<()> {
+        if !self.context.browser.engine.hit_tests_input_at_the_window() {
+            return Ok(());
+        }
+        let (PageTarget::Bidi(context), Some(hub)) =
+            (&self.inner.target, &self.context.session.hub)
+        else {
+            return Ok(());
+        };
+        if hub.in_front(context) {
+            return Ok(());
+        }
+        self.bring_to_front()
+            .await
+            .context("bring the tab forward for input")
+    }
+
     /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level
     /// context, which every engine hit-tests into any frame (Firefox through its
     /// window-level mouse events); Classic sends it to the anchor's frame.
@@ -1689,6 +1709,7 @@ impl Page {
                         .map(|action| to_top_level(action, anchor))
                         .collect::<Result<_>>()?,
                 };
+                self.front_for_window_input().await?;
                 let source = SourceActions::Pointer {
                     id: "onday-mouse".to_string(),
                     parameters: PointerParameters {
@@ -1916,6 +1937,7 @@ impl Page {
     ) -> Result<()> {
         match &self.inner.target {
             PageTarget::Bidi(context) => {
+                self.front_for_window_input().await?;
                 let source = SourceActions::Wheel {
                     id: "onday-wheel".to_string(),
                     actions: vec![WheelAction::Scroll {
@@ -2208,6 +2230,9 @@ impl Page {
                         context: context.clone(),
                     })
                     .await?;
+                if let Some(hub) = &self.context.session.hub {
+                    hub.brought_forward(context);
+                }
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;

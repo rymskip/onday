@@ -1411,6 +1411,56 @@ async fn click_in_a_hidden_window(engine: Engine) -> Result<()> {
     closed
 }
 
+/// A click on a page another tab has since covered reaches that page, not the
+/// tab in front.
+async fn click_in_a_tab_behind(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let clicked = async {
+        let context = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?;
+        let behind = context.page().await?;
+        behind.set_default_timeout(Duration::from_secs(10));
+        behind.goto(&base, WaitUntil::Load).await?;
+        let front = context.new_page().await?;
+        front.goto(&base, WaitUntil::Load).await?;
+        behind.get_by_test_id("increment").click().await?;
+        expect(&behind.get_by_test_id("count"))
+            .to_have_text("1")
+            .await?;
+        expect(&front.get_by_test_id("count"))
+            .to_have_text("0")
+            .await
+    }
+    .await;
+    let closed = browser.close().await;
+    clicked?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WebKit's minidriver; run with --ignored"]
+async fn webkit_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Webkit).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome and a display; run with --ignored"]
 async fn chromium_clicks_in_a_hidden_window_over_bidi() -> Result<()> {

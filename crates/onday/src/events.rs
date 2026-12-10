@@ -466,6 +466,10 @@ pub(crate) struct EventHub {
 struct HubState {
     pages: HashMap<BrowsingContextId, Weak<PageEvents>>,
     parents: HashMap<BrowsingContextId, BrowsingContextId>,
+    /// The tab onday knows its window shows: the first, then each one opened or
+    /// brought forward since. Unknown once that tab closes, as the browser
+    /// picks which shows next.
+    front: Option<BrowsingContextId>,
 }
 
 impl EventHub {
@@ -566,7 +570,20 @@ impl EventHub {
     }
 
     pub(crate) fn register(&self, context: BrowsingContextId, events: &Arc<PageEvents>) {
-        self.lock().pages.insert(context, Arc::downgrade(events));
+        let mut state = self.lock();
+        if state.pages.is_empty() && state.front.is_none() {
+            state.front = Some(context.clone());
+        }
+        state.pages.insert(context, Arc::downgrade(events));
+    }
+
+    /// Whether `context` is the tab onday knows its window shows.
+    pub(crate) fn in_front(&self, context: &BrowsingContextId) -> bool {
+        self.lock().front.as_ref() == Some(context)
+    }
+
+    pub(crate) fn brought_forward(&self, context: &BrowsingContextId) {
+        self.lock().front = Some(context.clone());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
@@ -800,10 +817,17 @@ impl EventHub {
     }
 
     fn on_context_created(self: &Arc<Self>, event: ContextCreated) {
-        if let Some(parent) = &event.0.parent {
-            self.lock()
-                .parents
-                .insert(event.0.context.clone(), parent.clone());
+        {
+            let mut state = self.lock();
+            match &event.0.parent {
+                Some(parent) => {
+                    state
+                        .parents
+                        .insert(event.0.context.clone(), parent.clone());
+                }
+                // A new tab opens in front, whoever opened it.
+                None => state.front = Some(event.0.context.clone()),
+            }
         }
         publish(&self.created_tx, event);
     }
@@ -812,6 +836,9 @@ impl EventHub {
         let mut state = self.lock();
         state.parents.remove(&event.0.context);
         state.pages.remove(&event.0.context);
+        if state.front.as_ref() == Some(&event.0.context) {
+            state.front = None;
+        }
     }
 }
 
