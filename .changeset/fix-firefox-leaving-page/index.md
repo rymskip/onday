@@ -17,3 +17,4 @@ In commit order.
 | 2026-12-10 07:17 | 235a309 | [fix(locator): click a field again when the page takes its focus back](2026-12-10-0717-stolen-focus.md) | 4f4099b (2026-10-21) |
 | 2026-12-10 07:18 | 8b1f09d | [test(browser): show WebKit refusing preload scripts in a frame sandboxed without scripts](2026-12-10-0718-sealed-frame.md) | 389d281 (2026-12-09) |
 | 2026-12-10 07:18 | 39d5f06 | [fix(page): grow a Firefox window that shows less than its viewport](2026-12-10-0718-window-fit.md) | 9650854 (2026-12-09) |
+| 2026-12-10 07:43 | d385bb4 | [fix(locator): leave the page's clipped boxes alone when scrolling inside a frame](2026-12-10-0743-frame-clip.md) | 0101a06 (2026-11-19) |
