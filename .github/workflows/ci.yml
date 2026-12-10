@@ -40,12 +40,13 @@ jobs:
       # needs a display and a window manager to iconify the window.
       - name: Install a window manager
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fluxbox
-      # A failing test prints its log, so its navigation events show here.
+      # A failing test prints its log, so its navigation events show here. The
+      # runner has no WebKit build or Safari, so their tests stay out.
       - env:
           RUST_LOG: onday=debug
         run: >-
           xvfb-run -a -s "-screen 0 1920x1080x24"
-          sh -c 'fluxbox & exec cargo test -p onday --test browser -- --ignored'
+          sh -c 'fluxbox & exec cargo test -p onday --test browser -- --ignored --skip webkit_ --skip safari_'
 
   publish:
     name: publish to crates.io

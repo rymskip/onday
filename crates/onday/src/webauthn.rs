@@ -2,7 +2,7 @@
 //! (`/session/{id}/webauthn/authenticator`), so `navigator.credentials`
 //! ceremonies can be answered by a software authenticator.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use http::Method;
 use serde::Serialize;
 use thirtyfour::common::command::FormatRequestData;
@@ -78,6 +78,12 @@ impl Page {
         &self,
         options: VirtualAuthenticatorOptions,
     ) -> Result<Authenticator> {
+        if !self.context.session.coverage.virtual_authenticators {
+            bail!(
+                "{} cannot answer a ceremony through a virtual authenticator",
+                self.context.browser.engine
+            );
+        }
         let body = serde_json::to_value(&options).context("serialize authenticator options")?;
         let id = self
             .driver_on_tab()

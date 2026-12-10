@@ -17,7 +17,7 @@ use crate::channel::{BidiChannel, Health, Liveness};
 use crate::context::{BrowserContext, ContextOptions};
 use crate::engine::Engine;
 use crate::events::EventHub;
-use crate::launch::{DriverSource, LaunchOptions, Protocol, ProtocolPreference};
+use crate::launch::{Coverage, DriverSource, LaunchOptions, Protocol};
 use crate::page::DEFAULT_TIMEOUT;
 use crate::poll::{Backoff, poll_until};
 
@@ -26,19 +26,24 @@ pub(crate) struct Session {
     pub(crate) driver: WebDriver,
     pub(crate) bidi: Option<BidiChannel>,
     pub(crate) hub: Option<Arc<EventHub>>,
+    pub(crate) coverage: Coverage,
     liveness: Arc<Liveness>,
     /// The Classic window commands currently target; held for a page operation.
     pub(crate) classic_window: tokio::sync::Mutex<Option<WindowHandle>>,
     endpoint: Endpoint,
+    after_quit: AfterQuit,
+}
+
+/// What is left running once the driver has ended the session.
+enum AfterQuit {
+    /// The driver quits the browser with the session.
+    Nothing,
+    /// safaridriver closes the session's windows and leaves its Safari running.
+    AutomationSafari,
 }
 
 impl Session {
-    async fn open(
-        endpoint: Endpoint,
-        engine: Engine,
-        caps: &Capabilities,
-        preference: ProtocolPreference,
-    ) -> Result<Session> {
+    async fn open(endpoint: Endpoint, engine: Engine, caps: &Capabilities) -> Result<Session> {
         let driver = match &endpoint {
             Endpoint::Managed(manager) => manager
                 .launch(caps.clone())
@@ -51,13 +56,20 @@ impl Session {
                 .await
                 .with_context(|| format!("start a session at {}", process.url))?,
         };
+        let after_quit = match (engine, &endpoint) {
+            (Engine::Safari, Endpoint::Managed(_) | Endpoint::Spawned(_)) => {
+                AfterQuit::AutomationSafari
+            }
+            (Engine::Safari, Endpoint::Url(_))
+            | (Engine::Chromium | Engine::Firefox | Engine::Webkit, _) => AfterQuit::Nothing,
+        };
         let liveness = Liveness::new(driver.clone());
         let offered = driver
             .handle()
             .capabilities()
             .get("webSocketUrl")
             .is_some_and(|url| url.is_string());
-        let bidi = if preference == ProtocolPreference::Auto && offered {
+        let bidi = if offered {
             match driver.bidi().await {
                 Ok(bidi) => Some(BidiChannel::new(bidi, liveness.clone())),
                 Err(error) => {
@@ -70,15 +82,31 @@ impl Session {
         } else {
             None
         };
+        if bidi.is_none() && engine == Engine::Firefox {
+            if let Err(error) = driver.quit().await {
+                tracing::warn!("closing the Firefox that offered no BiDi failed: {error}");
+            }
+            bail!(
+                "geckodriver offered no WebDriver BiDi connection; onday drives Firefox over BiDi only"
+            );
+        }
         if bidi.is_some() && engine == Engine::Chromium {
             // A driver that keeps its mapper somewhere else has no log to remove.
             if let Err(error) = crate::mapper::silence_log(&driver).await {
                 tracing::warn!("the BiDi mapper tab keeps its log: {error:#}");
             }
         }
+        let coverage = Coverage::of(
+            engine,
+            if bidi.is_some() {
+                Protocol::Bidi
+            } else {
+                Protocol::Classic
+            },
+        );
         let hub = match &bidi {
             Some(bidi) => Some(
-                EventHub::start(bidi.clone())
+                EventHub::start(bidi.clone(), coverage)
                     .await
                     .context("start BiDi event routing")?,
             ),
@@ -92,9 +120,11 @@ impl Session {
             driver,
             bidi,
             hub,
+            coverage,
             liveness,
             classic_window: tokio::sync::Mutex::new(Some(window)),
             endpoint,
+            after_quit,
         })
     }
 
@@ -106,8 +136,9 @@ impl Session {
         }
     }
 
-    /// End the session, then stop a driver process onday spawned for it. A browser
-    /// that is already gone only has its driver released.
+    /// End the session, then stop a driver process onday spawned for it and a
+    /// Safari the driver left running. A browser that is already gone only has
+    /// its driver released.
     pub(crate) async fn quit(&self) -> Result<()> {
         let quit = match self.liveness.gone() {
             Some(reason) => self.release(&reason),
@@ -135,7 +166,17 @@ impl Session {
                 child.wait().await.context("reap the driver process")?;
             }
         }
-        quit
+        let left = match self.after_quit {
+            AfterQuit::Nothing => Ok(()),
+            AfterQuit::AutomationSafari => crate::safari::quit_automation_instance().await,
+        };
+        match (quit, left) {
+            (Err(error), Err(left)) => {
+                tracing::warn!("quitting the automation Safari failed too: {left:#}");
+                Err(error)
+            }
+            (quit, left) => quit.and(left),
+        }
     }
 
     async fn end_session(&self) -> Result<()> {
@@ -182,7 +223,7 @@ impl BrowserInner {
     /// Another session with its own driver: some drivers (geckodriver) hold one session each.
     pub(crate) async fn open_session(&self) -> Result<Session> {
         let endpoint = endpoint_for(&self.options).await?;
-        Session::open(endpoint, self.engine, &self.caps, self.options.protocol).await
+        Session::open(endpoint, self.engine, &self.caps).await
     }
 }
 
@@ -207,7 +248,7 @@ impl Browser {
         let engine = options.engine;
         let caps = engine.capabilities(&options)?;
         let endpoint = endpoint_for(&options).await?;
-        let primary = Session::open(endpoint, engine, &caps, options.protocol)
+        let primary = Session::open(endpoint, engine, &caps)
             .await
             .with_context(|| format!("launch {engine}"))?;
         if let (Some((width, height)), true) = (options.window_size, engine != Engine::Chromium) {
@@ -233,6 +274,11 @@ impl Browser {
 
     pub fn protocol(&self) -> Protocol {
         self.inner.primary.protocol()
+    }
+
+    /// What this browser's sessions can do beyond what every driver offers.
+    pub fn coverage(&self) -> Coverage {
+        self.inner.primary.coverage
     }
 
     pub fn options(&self) -> &LaunchOptions {
@@ -279,10 +325,12 @@ impl Browser {
         .await
     }
 
-    /// A fresh, isolated context: a BiDi user context, or a new session on Classic.
+    /// A fresh, isolated context: a BiDi user context where the driver has them,
+    /// otherwise a new session, with a browser of its own where the driver
+    /// launches one per session.
     pub async fn new_context(&self, options: ContextOptions) -> Result<BrowserContext> {
         match &self.inner.primary.bidi {
-            Some(bidi) => {
+            Some(bidi) if self.inner.primary.coverage.user_contexts => {
                 let user_context = bidi.send(CreateUserContext::default()).await?.user_context;
                 BrowserContext::open(
                     self.inner.clone(),
@@ -293,14 +341,20 @@ impl Browser {
                 )
                 .await
             }
-            None => {
+            _ if !self.inner.primary.coverage.extra_contexts => bail!(
+                "{} allows one automation session per machine, so this browser has no room for \
+                 another context",
+                self.inner.engine
+            ),
+            _ => {
                 let session = Arc::new(self.inner.open_session().await?);
                 BrowserContext::open(self.inner.clone(), session, None, true, options).await
             }
         }
     }
 
-    /// End the session and stop any driver onday started.
+    /// End the session and stop any driver onday started, and the Safari a local
+    /// safaridriver launched for it.
     pub async fn close(&self) -> Result<()> {
         self.inner.primary.quit().await
     }
@@ -313,10 +367,20 @@ async fn endpoint_for(options: &LaunchOptions) -> Result<Endpoint> {
     let kind = match options.engine {
         Engine::Chromium => BrowserKind::Chrome,
         Engine::Firefox => BrowserKind::Firefox,
-        Engine::Webkit if cfg!(target_os = "macos") => BrowserKind::Safari,
+        Engine::Safari => BrowserKind::Safari,
         Engine::Webkit => {
             let binary = match &options.driver {
                 DriverSource::Binary(path) => path.clone(),
+                DriverSource::Managed | DriverSource::Remote(_) if cfg!(target_os = "macos") => {
+                    crate::install::cached_minidriver()?.with_context(|| {
+                        format!(
+                            "webkit on macOS runs minidriver from a WebKit build: download one from \
+                             https://webkit.org/build-archives/ and unpack it in {} as webkit-<build>, \
+                             pass the path of its Release/minidriver, or use the safari engine",
+                            crate::install::drivers_dir().display()
+                        )
+                    })?
+                }
                 DriverSource::Managed | DriverSource::Remote(_) => find_on_path("WebKitWebDriver").context(
                     "webkit needs WebKitWebDriver (install WebKitGTK's webdriver package or pass a driver path)",
                 )?,

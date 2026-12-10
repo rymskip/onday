@@ -3,7 +3,8 @@
 //! Needs real browsers, so the tests are ignored by default:
 //! `cargo test -p onday --test browser -- --ignored`. Browser binaries come from
 //! `ONDAY_CHROMIUM_EXECUTABLE` / `ONDAY_FIREFOX_EXECUTABLE` when the driver cannot
-//! discover them.
+//! discover them. WebKit on macOS needs a WebKit build archive's minidriver, from
+//! `ONDAY_WEBKIT_DRIVER` or the newest build unpacked in the drivers directory.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -12,8 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use onday::prelude::*;
 use onday::{
-    AppHooks, BrowserGone, Cookie, DialogPolicy, Fulfill, Health, Protocol, ProtocolPreference,
-    RouteAction, SameSite, ScreenshotOptions, StrictModeViolation, VirtualAuthenticatorOptions,
+    AppHooks, BrowserGone, Cookie, DialogPolicy, DriverSource, Fulfill, Health, PageLoadStrategy,
+    Protocol, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
+    VirtualAuthenticatorOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -23,11 +25,15 @@ const FRAME: &str = include_str!("fixture/frame.html");
 const SHOT: &str = include_str!("fixture/shot.html");
 const TALL: &str = include_str!("fixture/tall.html");
 const FAR: &str = include_str!("fixture/far.html");
+const DEEP: &str = include_str!("fixture/deep.html");
+const DEEP_FRAME: &str = include_str!("fixture/deep-frame.html");
 const COVER: &str = include_str!("fixture/cover.html");
 const DIALOG: &str = include_str!("fixture/dialog.html");
 const RESTART: &str = include_str!("fixture/restart.html");
 const REVEAL: &str = include_str!("fixture/reveal.html");
 const LOCKED: &str = include_str!("fixture/locked.html");
+const LOCKED_SHELL: &str = include_str!("fixture/locked-shell.html");
+const LOCKED_SHELL_FRAME: &str = include_str!("fixture/locked-shell-frame.html");
 const RESTART_FRAME: &str = include_str!("fixture/restart-frame.html");
 const CARDS: &str = include_str!("fixture/cards.html");
 const CARD_FRAME: &str = include_str!("fixture/card-frame.html");
@@ -95,6 +101,21 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/restart" => ("200 OK", "text/html; charset=utf-8", RESTART.to_string()),
                 "/reveal" => ("200 OK", "text/html; charset=utf-8", REVEAL.to_string()),
                 "/locked" => ("200 OK", "text/html; charset=utf-8", LOCKED.to_string()),
+                "/locked-shell" => ("200 OK", "text/html; charset=utf-8", LOCKED_SHELL.to_string()),
+                "/locked-shell-frame" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    LOCKED_SHELL_FRAME.to_string(),
+                ),
+                "/bottom" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Bottom</title><body style=\"margin: 0\">\
+                     <button id=\"bottom\" style=\"position: fixed; left: 20px; bottom: 2px; \
+                     height: 24px\" onclick=\"this.textContent = 'pressed'\">Bottom</button>\
+                     <script>window.__appReady = true;</script>"
+                        .to_string(),
+                ),
                 // Its fields load from a site no other fixture uses, so their frames
                 // start a process of their own, as a payment form's do.
                 "/cards" => (
@@ -116,8 +137,57 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/shot" => ("200 OK", "text/html; charset=utf-8", SHOT.to_string()),
                 "/tall" => ("200 OK", "text/html; charset=utf-8", TALL.to_string()),
                 "/far" => ("200 OK", "text/html; charset=utf-8", FAR.to_string()),
+                "/deep" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    DEEP.replace("__DEEP_ORIGIN__", &remote_origin),
+                ),
+                "/deep-same" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    DEEP.replace("__DEEP_ORIGIN__", ""),
+                ),
+                "/deep-frame" => ("200 OK", "text/html; charset=utf-8", DEEP_FRAME.to_string()),
                 "/cover" => ("200 OK", "text/html; charset=utf-8", COVER.to_string()),
                 "/dialog" => ("200 OK", "text/html; charset=utf-8", DIALOG.to_string()),
+                "/passkey" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Passkey</title>\
+                     <button id=\"enroll\">Enroll</button><p id=\"outcome\">idle</p><script>\
+                     document.getElementById('enroll').addEventListener('click', async () => {\
+                       const outcome = document.getElementById('outcome');\
+                       try {\
+                         const credential = await navigator.credentials.create({ publicKey: {\
+                           challenge: new Uint8Array(32), rp: { name: 'fixture' },\
+                           user: { id: new Uint8Array(16), name: 'person', displayName: 'Person' },\
+                           pubKeyCredParams: [{ type: 'public-key', alg: -7 }],\
+                           authenticatorSelection: { residentKey: 'required', userVerification: 'required' },\
+                           timeout: 10000 } });\
+                         outcome.textContent = credential === null ? 'none' : 'enrolled';\
+                       } catch (error) { outcome.textContent = 'refused: ' + error.name; }\
+                     });\
+                     window.__appReady = true;</script>"
+                        .to_string(),
+                ),
+                "/leaving" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Leaving</title><script>\
+                     fetch('/api/slow').catch((error) => console.error('left before the answer', String(error)));\
+                     window.__appReady = true;</script>"
+                        .to_string(),
+                ),
+                // A frame that may run no script, as an email preview is.
+                "/sealed" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Sealed</title>\
+                     <iframe id=\"sealed\" sandbox srcdoc=\"<p>sealed</p>\"></iframe><script>\
+                     document.getElementById('sealed').addEventListener('load', () => { window.sealedLoaded = true; });\
+                     </script>"
+                        .to_string(),
+                ),
                 "/script-redirect" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -132,7 +202,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 _ => ("404 Not Found", "text/plain", "missing".to_string()),
             };
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nx-fixture: served\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             if let Err(error) = stream.write_all(response.as_bytes()).await {
@@ -154,18 +224,28 @@ impl AppHooks for FixtureHooks {
     }
 }
 
-fn launch_options(engine: Engine, protocol: ProtocolPreference) -> LaunchOptions {
+fn launch_options(engine: Engine) -> LaunchOptions {
+    // MiniBrowser on macOS and Safari always open a window.
+    let headless = match engine {
+        Engine::Chromium | Engine::Firefox => true,
+        Engine::Webkit => !cfg!(target_os = "macos"),
+        Engine::Safari => false,
+    };
     let mut options = LaunchOptions::new(engine)
-        .protocol(protocol)
+        .headless(headless)
         .no_sandbox()
         .window_size(1280, 900);
-    let variable = match engine {
-        Engine::Chromium => "ONDAY_CHROMIUM_EXECUTABLE",
-        Engine::Firefox => "ONDAY_FIREFOX_EXECUTABLE",
-        Engine::Webkit => "ONDAY_WEBKIT_EXECUTABLE",
+    let (executable, driver) = match engine {
+        Engine::Chromium => (Some("ONDAY_CHROMIUM_EXECUTABLE"), None),
+        Engine::Firefox => (Some("ONDAY_FIREFOX_EXECUTABLE"), None),
+        Engine::Webkit => (Some("ONDAY_WEBKIT_EXECUTABLE"), Some("ONDAY_WEBKIT_DRIVER")),
+        Engine::Safari => (None, None),
     };
-    if let Ok(path) = std::env::var(variable) {
+    if let Some(Ok(path)) = executable.map(std::env::var) {
         options = options.executable(path);
+    }
+    if let Some(Ok(path)) = driver.map(std::env::var) {
+        options = options.driver(DriverSource::Binary(path.into()));
     }
     options
 }
@@ -212,14 +292,14 @@ fn install_tracing() {
     }
 }
 
-async fn scenario(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+async fn scenario(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, preference)).await?;
-    let expected = if preference == ProtocolPreference::Classic {
-        Protocol::Classic
-    } else {
-        Protocol::Bidi
+    let browser = Browser::launch(launch_options(engine)).await?;
+    // safaridriver opens no BiDi connection unless started with --bidi.
+    let expected = match engine {
+        Engine::Safari => Protocol::Classic,
+        Engine::Chromium | Engine::Firefox | Engine::Webkit => Protocol::Bidi,
     };
     ensure!(
         browser.protocol() == expected,
@@ -234,6 +314,7 @@ async fn scenario(engine: Engine, preference: ProtocolPreference) -> Result<()> 
 
 async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let bidi = browser.protocol() == Protocol::Bidi;
+    let coverage = browser.coverage();
     let context = browser
         .default_context(ContextOptions {
             hooks: Some(Arc::new(FixtureHooks)),
@@ -247,7 +328,8 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let page = context.page().await?;
     page.set_default_timeout(Duration::from_secs(10));
     redirects(&page, base).await?;
-    warming(&page, base, bidi).await?;
+    sealed_frame(&page, base, browser.engine()).await?;
+    warming(&page, base, coverage.navigation_events).await?;
     page.goto(base, WaitUntil::Load).await?;
     expect_page(&page).to_have_title("Onday fixture").await?;
     ensure!(
@@ -279,9 +361,9 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let nothing: Option<String> = page.evaluate("null").await?;
     ensure!(nothing.is_none(), "null should decode as None");
 
-    // Over BiDi the runtime lives in its own sandbox, out of reach of whatever the
-    // page does to its globals. Classic has no sandbox, so this holds for BiDi only.
-    if bidi {
+    // Where the driver has sandboxes the runtime lives in its own, out of reach of
+    // whatever the page does to its globals.
+    if coverage.sandbox {
         page.evaluate::<Option<String>>(
             "(() => { setTimeout(() => { JSON.stringify = () => { throw new Error('page broke JSON'); }; \
              Array.isArray = () => false; document.title = 'sabotaged'; }, 0); return null; })()",
@@ -439,18 +521,27 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         "a tab opened from the page's context is not listed beside it"
     );
     // Each tab takes a virtual authenticator of its own.
-    let on_sibling = sibling
-        .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
-        .await?;
-    let on_page = page
-        .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
-        .await?;
-    ensure!(
-        on_sibling != on_page,
-        "two tabs were handed the same authenticator {on_page:?}"
-    );
-    sibling.remove_virtual_authenticator(&on_sibling).await?;
-    page.remove_virtual_authenticator(&on_page).await?;
+    if coverage.virtual_authenticators {
+        let on_sibling = sibling
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        let on_page = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        ensure!(
+            on_sibling != on_page,
+            "two tabs were handed the same authenticator {on_page:?}"
+        );
+        sibling.remove_virtual_authenticator(&on_sibling).await?;
+        page.remove_virtual_authenticator(&on_page).await?;
+    } else {
+        ensure!(
+            page.add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+                .await
+                .is_err(),
+            "a driver without virtual authenticators attached one"
+        );
+    }
     sibling.close().await?;
     // Every match gets a locator of its own.
     let duplicates = page.get_by_test_id("dup").all().await?;
@@ -548,14 +639,35 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     expect(&remote.locator("#frame-input"))
         .to_have_value("across")
         .await?;
-    let remote_shot = remote.get_by_test_id("component-link").screenshot().await?;
+    let remote_shot = remote
+        .get_by_test_id("component-link")
+        .screenshot()
+        .await
+        .context("screenshot an element in the cross-origin frame")?;
     ensure!(
         remote_shot.starts_with(b"\x89PNG"),
         "cross-origin element shot is not a PNG"
     );
+    // Acting in a cross-origin frame leaves the page around it alone; WebKit
+    // logs any reach for it as the page's error.
+    let reached: Vec<String> = page
+        .console_messages(0)
+        .await?
+        .into_iter()
+        .filter(|message| message.text.starts_with("Blocked a frame"))
+        .map(|message| message.text)
+        .collect();
+    ensure!(
+        reached.is_empty(),
+        "acting in the cross-origin frame reached for the page: {reached:?}"
+    );
     expect(&frame_status).to_have_text("component 2").await?;
 
-    let shot = canvas.get_by_test_id("component-link").screenshot().await?;
+    let shot = canvas
+        .get_by_test_id("component-link")
+        .screenshot()
+        .await
+        .context("screenshot an element in the same-origin frame")?;
     ensure!(
         shot.starts_with(b"\x89PNG"),
         "framed element shot is not a PNG"
@@ -594,17 +706,43 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     status_is(&page, "confirmed").await?;
 
     // Routing, network and console.
-    if bidi {
+    if coverage.interception {
         page.route("**/api/data", Arc::new(mock_data)).await?;
         page.locator("#fetch-btn").click().await?;
         status_is(&page, "data:mocked").await?;
         page.unroute("**/api/data").await?;
     } else {
         let refused = page.route("**/api/data", Arc::new(mock_data)).await;
-        ensure!(refused.is_err(), "Classic sessions cannot intercept");
+        ensure!(
+            refused.is_err(),
+            "a session without interception routed a request"
+        );
     }
+    // A live receiver hears the request with no history read to drain it; a
+    // Classic page delivers only on reads.
+    let mut requests = page.on_network();
     page.locator("#fetch-btn").click().await?;
     status_is(&page, "data:real").await?;
+    if bidi {
+        let heard = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match requests.recv().await {
+                    Ok(entry) if entry.url.ends_with("/api/data") => return Ok(entry),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        bail!("the page stopped reporting its requests")
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|elapsed| anyhow::anyhow!("no live receiver heard /api/data: {elapsed}"))??;
+        ensure!(
+            heard.status == Some(200),
+            "the receiver heard /api/data answer {:?}",
+            heard.status
+        );
+    }
     // Through a wrapper, as a dev server's console forwarding does: the first
     // frame is the wrapper and the caller is further down the stack.
     page.evaluate::<bool>(
@@ -615,9 +753,14 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let settled = onday::poll_until(
         || async {
             page.network_requests(0).await.is_ok_and(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.url.ends_with("/api/data") && entry.status == Some(200))
+                entries.iter().any(|entry| {
+                    entry.url.ends_with("/api/data")
+                        && entry.status == Some(200)
+                        && entry.response_headers.iter().any(|header| {
+                            header.name.eq_ignore_ascii_case("x-fixture")
+                                && header.value == "served"
+                        })
+                })
             })
         },
         Duration::from_secs(5),
@@ -670,10 +813,24 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
 
     // Screenshots.
     let full = page
-        .screenshot(ScreenshotOptions { full_page: bidi })
+        .screenshot(ScreenshotOptions {
+            full_page: coverage.full_page_screenshots,
+        })
         .await?;
+    if !coverage.full_page_screenshots {
+        ensure!(
+            page.screenshot(ScreenshotOptions { full_page: true })
+                .await
+                .is_err(),
+            "a session without full-page shots took one"
+        );
+    }
     ensure!(full.starts_with(b"\x89PNG"), "not a PNG");
-    let element = page.locator("h1").screenshot().await?;
+    let element = page
+        .locator("h1")
+        .screenshot()
+        .await
+        .context("screenshot a top-level element")?;
     ensure!(element.starts_with(b"\x89PNG"), "element shot is not a PNG");
     element_shot_is_the_element(&page, base).await?;
     drop_onto_a_target_taller_than_its_box(&page, base).await?;
@@ -682,8 +839,10 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     click_into_a_frame_that_restarts_its_document(&page, base).await?;
     click_an_item_of_a_menu_scrolling_closes(&page, base).await?;
     clicks_never_shift_what_a_person_cannot_scroll(&page, base).await?;
+    frame_clicks_leave_the_page_clip_alone(&page, base).await?;
+    clicks_reach_the_viewport_bottom(browser, base).await?;
     type_into_an_input_low_in_a_fixed_dialog(&page, base).await?;
-    if bidi {
+    if coverage.sandbox {
         inspect_runs_under_pristine_globals(&page, base).await?;
     }
 
@@ -729,6 +888,18 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
             && flavor.same_site == Some(SameSite::Lax),
         "the cookie came back as {flavor:?}"
     );
+    if !browser.coverage().extra_contexts {
+        let refused = browser
+            .new_context(ContextOptions::default())
+            .await
+            .err()
+            .context("a second context opened where the driver allows one session")?;
+        ensure!(
+            format!("{refused:#}").contains("one automation session"),
+            "unexpected refusal of a second context: {refused:#}"
+        );
+        return Ok(());
+    }
     let other = browser.new_context(ContextOptions::default()).await?;
     let other_page = other.page().await?;
     other_page.goto(base, WaitUntil::Load).await?;
@@ -745,14 +916,15 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
 }
 
 /// Network idle waits out a fetch the page left open, and names it when the
-/// deadline passes first. Classic sees no request until it finishes.
+/// deadline passes first. Without live network events no request is seen until
+/// it finishes.
 async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> {
     page.goto(base, WaitUntil::Load)
         .await
         .context("open the page whose fetch is left open")?;
     page.evaluate::<bool>("(() => { window.__slow = fetch('/api/slow'); return true; })()")
         .await?;
-    if browser.protocol() == Protocol::Bidi {
+    if browser.coverage().live_network {
         let held = page
             .wait_for_network_idle(Duration::from_millis(200), Duration::from_millis(300))
             .await
@@ -770,7 +942,7 @@ async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> 
 }
 
 /// `goto` settles on wherever a redirect lands, not on the URL it was given.
-async fn warming(page: &Page, base: &str, bidi: bool) -> Result<()> {
+async fn warming(page: &Page, base: &str, navigation_events: bool) -> Result<()> {
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind a port to close")?
@@ -791,8 +963,8 @@ async fn warming(page: &Page, base: &str, bidi: bool) -> Result<()> {
         format!("{refused:#}").contains("after 1 attempt(s)"),
         "warming a refused address failed with {refused:#}"
     );
-    // Classic reports no navigation events, so it cannot tell an interruption.
-    if !bidi {
+    // Without navigation events an interruption cannot be told.
+    if !navigation_events {
         return Ok(());
     }
     // The page being left starts a navigation of its own while the warm's is in
@@ -883,6 +1055,52 @@ async fn redirects(page: &Page, base: &str) -> Result<()> {
     Ok(())
 }
 
+const SEALED_LOADED: &str = "window.sealedLoaded === true";
+
+/// A frame that may run no script holds none of the page's, so whatever it
+/// reports is the browser refusing onday's preload scripts: WebKit logs that
+/// refusal as the page's console error, in the words it uses for the page's
+/// own, and the other engines say nothing.
+async fn sealed_frame(page: &Page, base: &str, engine: Engine) -> Result<()> {
+    page.goto(&format!("{base}/sealed"), WaitUntil::Load)
+        .await?;
+    let loaded = onday::poll_until(
+        || async {
+            page.evaluate::<bool>(SEALED_LOADED)
+                .await
+                .is_ok_and(|loaded| loaded)
+        },
+        Duration::from_secs(5),
+        onday::Backoff::FAST,
+    )
+    .await;
+    ensure!(
+        loaded,
+        "the sealed frame never loaded: {:?}",
+        page.evaluate::<bool>(SEALED_LOADED).await
+    );
+    let refusal_seen = || async {
+        page.console_messages(0).await.is_ok_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.text.contains("sandboxed"))
+        })
+    };
+    match engine {
+        Engine::Webkit => ensure!(
+            onday::poll_until(refusal_seen, Duration::from_secs(5), onday::Backoff::FAST).await,
+            "WebKit no longer reports refusing onday's preload scripts in a sealed frame: {:?}",
+            page.console_messages(0).await?
+        ),
+        Engine::Chromium | Engine::Firefox | Engine::Safari => ensure!(
+            !refusal_seen().await,
+            "the sealed frame logged {:?}",
+            page.console_messages(0).await?
+        ),
+    }
+    Ok(())
+}
+
 /// A locator types like a person and checks what the field holds.
 async fn typing(page: &Page) -> Result<()> {
     // A label covering the input forwards the pointer click's focus to it.
@@ -909,6 +1127,11 @@ async fn typing(page: &Page) -> Result<()> {
     page.locator("#notes").type_into("only line").await?;
     expect(&page.locator("#notes"))
         .to_have_value("only line")
+        .await?;
+    // A page that takes focus back as the field opens gets a second click.
+    page.locator("#stolen").type_into("kept").await?;
+    expect(&page.locator("#stolen"))
+        .to_have_value("kept")
         .await?;
     page.locator("#editor").type_into("typed").await?;
     expect(&page.locator("#editor"))
@@ -1065,7 +1288,7 @@ async fn vanishing(vanish: Vanish) -> Result<()> {
     let base = serve().await?;
     let browser = step(
         "launching chromium",
-        Browser::launch(launch_options(Engine::Chromium, ProtocolPreference::Auto)),
+        Browser::launch(launch_options(Engine::Chromium)),
     )
     .await?;
     let page = step("opening a page", async {
@@ -1131,8 +1354,7 @@ async fn chromium_reports_a_vanished_browser() -> Result<()> {
 async fn chromium_types_into_frames_that_moved_process() -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser =
-        Browser::launch(launch_options(Engine::Chromium, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(Engine::Chromium)).await?;
     let typed = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1165,21 +1387,15 @@ async fn chromium_types_into_frames_that_moved_process() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_over_bidi() -> Result<()> {
-    scenario(Engine::Chromium, ProtocolPreference::Auto).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome; run with --ignored"]
-async fn chromium_over_classic() -> Result<()> {
-    scenario(Engine::Chromium, ProtocolPreference::Classic).await
+    scenario(Engine::Chromium).await
 }
 
 /// A headed browser whose window is minimized stops rendering frames, so any wait
 /// paced by animation frames never ends. Clicks must still go through.
-async fn click_in_a_hidden_window(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+async fn click_in_a_hidden_window(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, preference).headed()).await?;
+    let browser = Browser::launch(launch_options(engine).headed()).await?;
     let clicked = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1208,34 +1424,512 @@ async fn click_in_a_hidden_window(engine: Engine, preference: ProtocolPreference
     closed
 }
 
+/// A click on a page another tab has since covered reaches that page, not the
+/// tab in front.
+async fn click_in_a_tab_behind(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let clicked = async {
+        let context = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?;
+        let behind = context.page().await?;
+        behind.set_default_timeout(Duration::from_secs(10));
+        behind.goto(&base, WaitUntil::Load).await?;
+        let front = context.new_page().await?;
+        front.goto(&base, WaitUntil::Load).await?;
+        behind.get_by_test_id("increment").click().await?;
+        expect(&behind.get_by_test_id("count"))
+            .to_have_text("1")
+            .await?;
+        expect(&front.get_by_test_id("count"))
+            .to_have_text("0")
+            .await
+    }
+    .await;
+    let closed = browser.close().await;
+    clicked?;
+    closed
+}
+
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome and a display; run with --ignored"]
-async fn chromium_clicks_in_a_hidden_window_over_bidi() -> Result<()> {
-    click_in_a_hidden_window(Engine::Chromium, ProtocolPreference::Auto).await
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WebKit's minidriver; run with --ignored"]
+async fn webkit_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
+    click_in_a_tab_behind(Engine::Webkit).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome and a display; run with --ignored"]
-async fn chromium_clicks_in_a_hidden_window_over_classic() -> Result<()> {
-    click_in_a_hidden_window(Engine::Chromium, ProtocolPreference::Classic).await
+async fn chromium_clicks_in_a_hidden_window_over_bidi() -> Result<()> {
+    click_in_a_hidden_window(Engine::Chromium).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox and a display; run with --ignored"]
 async fn firefox_clicks_in_a_hidden_window_over_bidi() -> Result<()> {
-    click_in_a_hidden_window(Engine::Firefox, ProtocolPreference::Auto).await
+    click_in_a_hidden_window(Engine::Firefox).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox; run with --ignored"]
 async fn firefox_over_bidi() -> Result<()> {
-    scenario(Engine::Firefox, ProtocolPreference::Auto).await
+    scenario(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_over_bidi() -> Result<()> {
+    scenario(Engine::Webkit).await
+}
+
+/// Each WebKit session launches a browser of its own, so two run side by side
+/// and neither sees the other's storage.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_runs_side_by_side() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let options = launch_options(Engine::Webkit);
+    let (first, second) =
+        tokio::try_join!(Browser::launch(options.clone()), Browser::launch(options))?;
+    let checked = async {
+        let first_page = first
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        let second_page = second
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        first_page.goto(base.as_str(), WaitUntil::Load).await?;
+        second_page.goto(base.as_str(), WaitUntil::Load).await?;
+        first_page
+            .evaluate::<bool>("(() => { localStorage.setItem('owner', 'first'); return true; })()")
+            .await?;
+        let seen: Option<String> = second_page
+            .evaluate("localStorage.getItem('owner')")
+            .await?;
+        ensure!(seen.is_none(), "the second browser saw {seen:?}");
+        expect_page(&second_page)
+            .to_have_title("Onday fixture")
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let (closed_first, closed_second) = tokio::join!(first.close(), second.close());
+    checked?;
+    closed_first?;
+    closed_second
+}
+
+/// The engine's driver keeps downloads where it chooses, so a context asking
+/// for a downloads directory is refused rather than silently ignored.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_refuses_a_downloads_directory() -> Result<()> {
+    install_tracing();
+    let browser = Browser::launch(launch_options(Engine::Webkit)).await?;
+    let opened = browser
+        .default_context(ContextOptions {
+            downloads_dir: Some(std::env::temp_dir().join("onday-webkit-downloads")),
+            ..ContextOptions::default()
+        })
+        .await;
+    let closed = browser.close().await;
+    let refusal = opened
+        .err()
+        .context("a WebKit context took a downloads directory")?;
+    ensure!(
+        format!("{refusal:#}").contains("keeps downloads where its driver puts them"),
+        "the refusal said {refusal:#}"
+    );
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_over_classic() -> Result<()> {
+    scenario(Engine::Safari).await
+}
+
+/// Under the `none` page-load strategy a Classic Navigate To answers before the
+/// browser leaves the document it was on, so `goto` waits for it to leave
+/// rather than reading the old document as a navigation that went nowhere.
+async fn navigate_without_waiting_for_load(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser =
+        Browser::launch(launch_options(engine).page_load_strategy(PageLoadStrategy::None)).await?;
+    let navigated = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/"), WaitUntil::Commit).await?;
+        page.goto(&format!("{base}/slow-page"), WaitUntil::Commit)
+            .await
+            .context("navigate to a page that answers slowly")?;
+        let landed = page.url().await?;
+        ensure!(
+            landed.ends_with("/slow-page"),
+            "goto returned on {landed}, not the slow page"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    navigated.and(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_navigates_without_waiting_for_load() -> Result<()> {
+    navigate_without_waiting_for_load(Engine::Safari).await
+}
+
+/// What a page logs once a navigation away from it has begun is marked as the
+/// leaving page's, and what the page it lands on logs is not. Firefox cancels the
+/// leaving page's fetch and runs its handler; Chromium may never run it. Where
+/// capture misses what a page does while it loads, the scenario does it once the
+/// page has loaded.
+async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let marked = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        page.goto(&format!("{base}/leaving"), WaitUntil::Ready)
+            .await?;
+        if !browser.coverage().load_capture {
+            page.evaluate::<bool>(
+                "(() => { fetch('/api/slow').catch((error) => console.error('left before the answer', String(error))); return true; })()",
+            )
+            .await?;
+        }
+        page.goto(&format!("{base}/second"), WaitUntil::Ready)
+            .await?;
+        if !browser.coverage().load_capture {
+            page.evaluate::<bool>("(() => { console.error('second page error'); return true; })()")
+                .await?;
+        }
+        let arrived = onday::poll_until(
+            || async {
+                page.console_messages(0).await.is_ok_and(|messages| {
+                    messages
+                        .iter()
+                        .any(|message| message.text.contains("second page error"))
+                })
+            },
+            Duration::from_secs(5),
+            onday::Backoff::FAST,
+        )
+        .await;
+        let console = page.console_messages(0).await?;
+        ensure!(arrived, "console: {console:?}");
+        let landed = console
+            .iter()
+            .find(|message| message.text.contains("second page error"))
+            .context("the second page's error is in the console")?;
+        ensure!(
+            !landed.leaving,
+            "the landed page's message is its own: {landed:?}"
+        );
+        let left = console
+            .iter()
+            .find(|message| message.text.contains("left before the answer"));
+        match (engine, left) {
+            (_, Some(left)) => ensure!(left.leaving, "the leaving page's message: {left:?}"),
+            (Engine::Firefox, None) => {
+                bail!("Firefox ran no handler for the cancelled fetch: {console:?}")
+            }
+            (Engine::Chromium | Engine::Webkit | Engine::Safari, None) => {}
+        }
+        // A port just released refuses the connection; a low one such as 9 is
+        // blocked by Firefox before any request exists.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .context("bind a port to release")?
+            .local_addr()
+            .context("released port")?
+            .port();
+        page.evaluate::<bool>(&format!(
+            "fetch('http://127.0.0.1:{closed}/refused').then(() => true, () => true)"
+        ))
+        .await?;
+        let settled = onday::poll_until(
+            || async {
+                page.network_requests(0).await.is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .any(|entry| entry.url.ends_with("/refused") && entry.error.is_some())
+                })
+            },
+            Duration::from_secs(5),
+            onday::Backoff::FAST,
+        )
+        .await;
+        let requests = page.network_requests(0).await?;
+        ensure!(settled, "the refused request never settled: {requests:?}");
+        let refused = requests
+            .iter()
+            .find(|entry| entry.url.ends_with("/refused"))
+            .context("the refused request is recorded")?;
+        ensure!(
+            !refused.leaving,
+            "a request the landed page made failed on its own: {refused:?}"
+        );
+        if !browser.coverage().live_network {
+            let cancelled = requests
+                .iter()
+                .find(|entry| entry.url.ends_with("/api/slow"))
+                .with_context(|| format!("the cancelled request is recorded: {requests:?}"))?;
+            ensure!(
+                cancelled.error.is_some() && cancelled.leaving,
+                "the leaving page's cancelled request: {cancelled:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    marked?;
+    closed
+}
+
+/// A press aimed deep inside a frame that sits away from the page's corner lands
+/// on its target, not on the backdrop beside the frame.
+async fn press_deep_in_a_frame(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let pressed = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        // The frame from another site, from another origin of the same site,
+        // and from the page's own origin, then inside a box a transform moves
+        // away from its layout position.
+        let same_site = base.replace("127.0.0.1", "localhost");
+        for url in [
+            format!("{base}/deep"),
+            format!("{same_site}/deep"),
+            format!("{base}/deep-same"),
+            format!("{base}/deep?centred"),
+            format!("{base}/deep-same?centred"),
+        ] {
+            page.goto(&url, WaitUntil::Ready).await?;
+            let frame = page.locator("#deep-frame");
+            frame
+                .locator("#deep-action")
+                .click()
+                .await
+                .with_context(|| format!("press in {url}"))?;
+            expect(&page.locator("#deep-status"))
+                .to_have_text("waiting")
+                .await
+                .with_context(|| format!("the press in {url} missed the frame"))?;
+            expect(&frame.locator("#deep-frame-status"))
+                .to_have_text("pressed")
+                .await
+                .with_context(|| format!("the press in {url}"))?;
+            frame.locator("#deep-input").fill("typed").await?;
+            expect(&frame.locator("#deep-input"))
+                .to_have_value("typed")
+                .await
+                .with_context(|| format!("typing in {url}"))?;
+            expect(&page.locator("#deep-status"))
+                .to_have_text("waiting")
+                .await
+                .with_context(|| format!("the backdrop in {url}"))?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    pressed?;
+    closed
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox; run with --ignored"]
-async fn firefox_over_classic() -> Result<()> {
-    scenario(Engine::Firefox, ProtocolPreference::Classic).await
+async fn firefox_presses_deep_in_a_frame_over_bidi() -> Result<()> {
+    press_deep_in_a_frame(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_presses_deep_in_a_frame_over_bidi() -> Result<()> {
+    press_deep_in_a_frame(Engine::Chromium).await
+}
+
+/// A ceremony on a tab with a virtual authenticator is answered by it.
+async fn passkey_ceremony(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let enrolled = async {
+        let page = browser
+            .default_context(ContextOptions {
+                hooks: Some(Arc::new(FixtureHooks)),
+                ..ContextOptions::default()
+            })
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(15));
+        // WebAuthn refuses an IP address as the relying party.
+        let host = base.replace("127.0.0.1", "localhost");
+        page.goto(&format!("{host}/passkey"), WaitUntil::Ready)
+            .await?;
+        let authenticator = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await?;
+        page.locator("#enroll").click().await?;
+        expect(&page.locator("#outcome"))
+            .to_have_text("enrolled")
+            .await?;
+        page.remove_virtual_authenticator(&authenticator).await
+    }
+    .await;
+    let closed = browser.close().await;
+    enrolled?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_answers_a_passkey_ceremony() -> Result<()> {
+    passkey_ceremony(Engine::Firefox).await
+}
+
+/// Ending a Safari session leaves the Safari safaridriver launched running and
+/// paired with it, so closing the browser quits that Safari too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_quits_when_closed() -> Result<()> {
+    install_tracing();
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    ensure!(
+        automation_safari_running()?,
+        "no Safari running for automation while the session is open"
+    );
+    browser.close().await?;
+    ensure!(
+        !automation_safari_running()?,
+        "the Safari launched for automation was still running after close"
+    );
+    Ok(())
+}
+
+fn automation_safari_running() -> Result<bool> {
+    let listing = std::process::Command::new("ps")
+        .args(["-axo", "args="])
+        .output()
+        .context("list processes")?;
+    ensure!(listing.status.success(), "ps failed: {}", listing.status);
+    Ok(String::from_utf8(listing.stdout)
+        .context("read the process list")?
+        .lines()
+        .any(|args| {
+            let mut words = args.split_whitespace();
+            words
+                .next()
+                .is_some_and(|executable| executable.ends_with("/Safari.app/Contents/MacOS/Safari"))
+                && words.any(|word| word == "--automation")
+        }))
+}
+
+/// Safari's driver takes a virtual authenticator and then lets every ceremony
+/// time out, so attaching one is refused rather than left to hang.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_refuses_a_virtual_authenticator() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    let refused = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/"), WaitUntil::Commit).await?;
+        let refusal = page
+            .add_virtual_authenticator(VirtualAuthenticatorOptions::default())
+            .await
+            .err()
+            .context("Safari took a virtual authenticator")?;
+        ensure!(
+            format!("{refusal:#}").contains("cannot answer a ceremony"),
+            "the refusal said {refusal:#}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    refused.and(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_answers_a_passkey_ceremony() -> Result<()> {
+    passkey_ceremony(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_marks_what_a_leaving_page_logs() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_marks_what_a_leaving_page_logs() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_marks_what_a_leaving_page_cancelled() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_marks_what_a_leaving_page_cancelled() -> Result<()> {
+    messages_of_a_leaving_page(Engine::Safari).await
 }
 
 /// A drop zone taller than the box that scrolls it settles once scrolled into
@@ -1307,6 +2001,39 @@ async fn click_an_item_of_a_menu_scrolling_closes(page: &Page, base: &str) -> Re
     Ok(())
 }
 
+/// A click inside a frame leaves the page's clipped boxes where a person left
+/// them. A browser carries a frame's scroll out into the page around it, so a
+/// shell that scrolls for nobody would otherwise keep its toolbar shifted out
+/// of sight, out of every later action's reach.
+async fn frame_clicks_leave_the_page_clip_alone(page: &Page, base: &str) -> Result<()> {
+    page.goto(&format!("{base}/locked-shell"), WaitUntil::Ready)
+        .await?;
+    let frame = page.locator("#shell-frame");
+    frame.locator("#shell-node").click().await?;
+    expect(&frame.locator("#shell-node"))
+        .to_have_text("pressed")
+        .await?;
+    let shifted: i64 = page
+        .evaluate("Math.round(document.getElementById('shell').scrollTop)")
+        .await?;
+    ensure!(
+        shifted == 0,
+        "a click inside the frame scrolled the clipped shell {shifted}px"
+    );
+    page.locator("#shell-tool")
+        .click_with(ClickOptions {
+            timeout: Some(Duration::from_secs(5)),
+            ..ClickOptions::default()
+        })
+        .await
+        .context("the shell's toolbar after a click inside its frame")?;
+    expect(&page.locator("#shell-status"))
+        .to_have_text("tool")
+        .await?;
+    page.goto(base, WaitUntil::Load).await?;
+    Ok(())
+}
+
 /// A click scrolls only what a person could scroll. A drawer that clips
 /// sideways keeps its offset through every retry's forced alignment, and a
 /// target only a sideways shift of it would reveal is out of reach, so the
@@ -1349,6 +2076,38 @@ async fn clicks_never_shift_what_a_person_cannot_scroll(page: &Page, base: &str)
         .to_have_text("clicked 1")
         .await?;
     page.goto(base, WaitUntil::Load).await?;
+    Ok(())
+}
+
+/// A click reaches the bottom edge of a viewport the context emulates at the
+/// window's own size. The window's size counts its toolbars, so Firefox lays
+/// that viewport out taller than the window shows, and input past what the
+/// window shows is dropped without an error.
+async fn clicks_reach_the_viewport_bottom(browser: &Browser, base: &str) -> Result<()> {
+    if !browser.coverage().extra_contexts {
+        return Ok(());
+    }
+    let context = browser
+        .new_context(ContextOptions {
+            viewport: Some((1280, 900)),
+            ..ContextOptions::default()
+        })
+        .await?;
+    let page = context.page().await?;
+    page.goto(&format!("{base}/bottom"), WaitUntil::Ready)
+        .await?;
+    page.locator("#bottom")
+        .click_with(ClickOptions {
+            timeout: Some(Duration::from_secs(5)),
+            ..ClickOptions::default()
+        })
+        .await?;
+    expect(&page.locator("#bottom"))
+        .with_timeout(Duration::from_secs(2))
+        .to_have_text("pressed")
+        .await
+        .context("a click on the viewport's bottom edge reached nothing")?;
+    context.close().await?;
     Ok(())
 }
 
@@ -1454,4 +2213,79 @@ async fn inspect_runs_under_pristine_globals(page: &Page, base: &str) -> Result<
     ensure!(!leaked, "inspect sees a global the page defined");
     page.goto(base, WaitUntil::Load).await?;
     Ok(())
+}
+
+/// A host cookie stays on its host, as a server's cookie without a `Domain`
+/// attribute does: a subdomain does not get it. A browser that would keep a
+/// cookie set for a bare host on every subdomain refuses one.
+async fn host_cookies_stay_on_their_host(engine: Engine) -> Result<()> {
+    let base = serve().await?;
+    let port = base
+        .rsplit(':')
+        .next()
+        .context("the fixture server's address names no port")?
+        .to_string();
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let checked = async {
+        let context = browser.default_context(ContextOptions::default()).await?;
+        let page = context.page().await?;
+        page.goto(&format!("http://localhost:{port}/"), WaitUntil::Load)
+            .await?;
+        page.add_host_cookies(vec![Cookie::new("kept", "here").path("/")])
+            .await?;
+        if browser.protocol() == Protocol::Bidi && !browser.coverage().remote_host_cookies {
+            let refused = context
+                .add_cookies(vec![
+                    Cookie::new("spread", "everywhere")
+                        .domain("localhost")
+                        .path("/"),
+                ])
+                .await
+                .err()
+                .context("a cookie for a bare host was taken and kept for every subdomain")?;
+            ensure!(
+                format!("{refused:#}").contains("Page::add_host_cookies"),
+                "the refusal said {refused:#}"
+            );
+        }
+        let on_host: String = page.evaluate("document.cookie").await?;
+        page.goto(
+            &format!("http://sub.localhost:{port}/second"),
+            WaitUntil::Load,
+        )
+        .await?;
+        let on_subdomain: String = page.evaluate("document.cookie").await?;
+        ensure!(
+            on_host.contains("kept=here") && !on_subdomain.contains("kept"),
+            "localhost read {on_host:?} and sub.localhost read {on_subdomain:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    checked.and(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn chromium_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn firefox_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn webkit_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_keeps_host_cookies_over_classic() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Safari).await
 }

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Locked shell frame</title>
+  <style>
+    body { margin: 0; }
+    /* The canvas scrolls inside its frame, and its last node sits at the end of
+       that scroll, where centring it needs more than the canvas can give. */
+    #surface { height: 100vh; overflow: auto; }
+    .surface-fill { height: 1100px; }
+    #shell-node { display: block; width: 160px; height: 40px; }
+  </style>
+</head>
+<body>
+  <div id="surface">
+    <div class="surface-fill"></div>
+    <button id="shell-node" type="button" onclick="this.textContent = 'pressed'">Node</button>
+  </div>
+</body>
+</html>

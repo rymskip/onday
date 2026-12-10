@@ -64,6 +64,7 @@ second line</textarea>
       onpointermove="if (window.__stroke) window.__stroke.push('move')"
       onpointerup="if (window.__stroke) window.__stroke.push('up')"></div>
     <div id="scroller" style="height: 80px; width: 200px; overflow-y: scroll"><div style="height: 600px">Tall</div></div>
+    <input id="stolen" aria-label="Stolen" value="" onfocus="if (!window.__stolen) { window.__stolen = true; setTimeout(() => document.getElementById('qty').focus(), 0); }">
     <input id="upload" type="file" style="display:none">
     <button id="alert-btn" onclick="document.getElementById('status').textContent = confirm('Proceed?') ? 'confirmed' : 'cancelled'">Ask</button>
     <button id="fetch-btn" onclick="load()">Load data</button>

@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
+use crate::launch::Coverage;
 use crate::proto::{
     BeforeRequestSentEvent, FetchErrorEvent, LogEntryEvent, NavigationStartedEvent,
     ResponseCompletedEvent, WireHeader,
@@ -42,6 +43,11 @@ pub struct ConsoleMessage {
     /// caller is often further down.
     #[serde(default)]
     pub stack: Vec<String>,
+    /// Logged by a document the page had already begun to navigate away from.
+    /// Firefox cancels such a document's requests and still runs the handlers
+    /// that report them; nobody sees that document again.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 /// An HTTP header.
@@ -83,6 +89,12 @@ pub struct NetworkEntry {
     /// What started the request, as the browser names it (`fetch`,
     /// `xmlhttprequest`, `script`, `img`, ...); `None` when it does not say.
     pub initiator_type: Option<String>,
+    /// Failed after the document that made it had begun to leave. WebKit
+    /// cancels such requests with the message it gives any failure, so only
+    /// the in-page capture can tell; live events name the cancellation in
+    /// `error` instead (`net::ERR_ABORTED`, `NS_BINDING_ABORTED`).
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 impl NetworkEntry {
@@ -210,17 +222,25 @@ impl PageEvents {
         timestamp: u64,
         stack: Vec<String>,
     ) {
+        let leaving = self.navigation.borrow().phase == LoadPhase::Started;
+        self.push_console_message(ConsoleMessage {
+            seq: 0,
+            level,
+            text,
+            timestamp,
+            location: stack.first().cloned(),
+            stack,
+            leaving,
+        });
+    }
+
+    /// Record `message` as the page's next, whose `leaving` its source decided:
+    /// the capture script knows it from the document that logged it.
+    pub(crate) fn push_console_message(&self, mut message: ConsoleMessage) {
         let message = {
             let mut history = self.lock_history();
             history.next_console = history.next_console.saturating_add(1);
-            let message = ConsoleMessage {
-                seq: history.next_console,
-                level,
-                text,
-                timestamp,
-                location: stack.first().cloned(),
-                stack,
-            };
+            message.seq = history.next_console;
             history.console.push_back(message.clone());
             if history.console.len() > CONSOLE_CAP {
                 history.console.pop_front();
@@ -264,6 +284,7 @@ impl PageEvents {
             request_headers: headers,
             response_headers: Vec::new(),
             initiator_type,
+            leaving: false,
         });
         if history.network.len() > NETWORK_CAP {
             history.network.pop_front();
@@ -352,6 +373,11 @@ impl PageEvents {
         }
     }
 
+    /// Whether anyone holds a console or network receiver.
+    pub(crate) fn has_live_listeners(&self) -> bool {
+        self.console_tx.receiver_count() > 0 || self.network_tx.receiver_count() > 0
+    }
+
     pub(crate) fn dialog(&self) -> Option<Dialog> {
         self.dialog
             .lock()
@@ -385,7 +411,19 @@ impl PageEvents {
         phase: LoadPhase,
     ) {
         self.navigation.send_if_modified(|state| {
-            let newest = id.is_none() || state.id.as_ref() == id;
+            // WebKit aborts the document a scheduled navigation replaces without
+            // naming a navigation, after the replacement has started.
+            let newest = match (id, phase) {
+                (Some(id), _) => state.id.as_ref() == Some(id),
+                (None, LoadPhase::Failed) => state.url == url,
+                (
+                    None,
+                    LoadPhase::Started
+                    | LoadPhase::Committed
+                    | LoadPhase::DomContentLoaded
+                    | LoadPhase::Loaded,
+                ) => true,
+            };
             let advances = match phase {
                 LoadPhase::Failed => state.phase == LoadPhase::Started,
                 // Firefox labels the replaced document's events with its successor's id,
@@ -428,10 +466,17 @@ pub(crate) struct EventHub {
 struct HubState {
     pages: HashMap<BrowsingContextId, Weak<PageEvents>>,
     parents: HashMap<BrowsingContextId, BrowsingContextId>,
+    /// The tab onday knows its window shows: the first, then each one opened or
+    /// brought forward since. Unknown once that tab closes, as the browser
+    /// picks which shows next.
+    front: Option<BrowsingContextId>,
 }
 
 impl EventHub {
-    pub(crate) async fn start(channel: BidiChannel) -> anyhow::Result<Arc<EventHub>> {
+    pub(crate) async fn start(
+        channel: BidiChannel,
+        coverage: Coverage,
+    ) -> anyhow::Result<Arc<EventHub>> {
         use anyhow::Context as _;
         let bidi = channel.raw().clone();
         let hub = Arc::new(EventHub {
@@ -441,17 +486,20 @@ impl EventHub {
             created_tx: broadcast::channel(64).0,
         });
         let mut tasks = Vec::new();
-        // One ordered stream, so a replaced navigation's failure cannot overtake its successor's start.
+        // One ordered stream, so a replaced navigation's failure cannot overtake its
+        // successor's start, and a message the page logs is read against the
+        // navigation it was logged during.
         tasks.push(spawn_raw_stream(
             &hub,
             bidi.subscribe_raw(),
             |hub, event| {
-                hub.on_navigation(event);
+                hub.on_document(event);
             },
         ));
         bidi.session()
             .subscribe_many(
                 [
+                    LogEntryEvent::METHOD,
                     NavigationStartedEvent::METHOD,
                     NavigationCommitted::METHOD,
                     FragmentNavigated::METHOD,
@@ -462,35 +510,32 @@ impl EventHub {
                 .map(String::from),
             )
             .await
-            .context("subscribe browsingContext navigation events")?;
+            .context("subscribe log and browsingContext navigation events")?;
         if let Err(error) = bidi.session().subscribe(NavigationAborted::METHOD).await {
             // Firefox has no such event; it reports a replaced navigation as navigationFailed.
             tracing::debug!("the browser has no {}: {error}", NavigationAborted::METHOD);
         }
-        tasks.push(spawn_stream::<LogEntryEvent>(
-            &hub,
-            bidi.subscribe().await.context("subscribe log.entryAdded")?,
-            |hub, event| hub.on_log(event),
-        ));
-        // One ordered stream, so a response cannot be handled before the request it answers.
-        tasks.push(spawn_raw_stream(
-            &hub,
-            bidi.subscribe_raw(),
-            |hub, event| {
-                hub.on_network(event);
-            },
-        ));
-        bidi.session()
-            .subscribe_many(
-                [
-                    BeforeRequestSentEvent::METHOD,
-                    ResponseCompletedEvent::METHOD,
-                    FetchErrorEvent::METHOD,
-                ]
-                .map(String::from),
-            )
-            .await
-            .context("subscribe network events")?;
+        if coverage.live_network {
+            // One ordered stream, so a response cannot be handled before the request it answers.
+            tasks.push(spawn_raw_stream(
+                &hub,
+                bidi.subscribe_raw(),
+                |hub, event| {
+                    hub.on_network(event);
+                },
+            ));
+            bidi.session()
+                .subscribe_many(
+                    [
+                        BeforeRequestSentEvent::METHOD,
+                        ResponseCompletedEvent::METHOD,
+                        FetchErrorEvent::METHOD,
+                    ]
+                    .map(String::from),
+                )
+                .await
+                .context("subscribe network events")?;
+        }
         // One ordered stream, so a dialog's closing cannot be handled before its
         // opening and leave a closed dialog on record.
         tasks.push(spawn_raw_stream(
@@ -525,7 +570,20 @@ impl EventHub {
     }
 
     pub(crate) fn register(&self, context: BrowsingContextId, events: &Arc<PageEvents>) {
-        self.lock().pages.insert(context, Arc::downgrade(events));
+        let mut state = self.lock();
+        if state.pages.is_empty() && state.front.is_none() {
+            state.front = Some(context.clone());
+        }
+        state.pages.insert(context, Arc::downgrade(events));
+    }
+
+    /// Whether `context` is the tab onday knows its window shows.
+    pub(crate) fn in_front(&self, context: &BrowsingContextId) -> bool {
+        self.lock().front.as_ref() == Some(context)
+    }
+
+    pub(crate) fn brought_forward(&self, context: &BrowsingContextId) {
+        self.lock().front = Some(context.clone());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
@@ -690,9 +748,16 @@ impl EventHub {
         }
     }
 
-    fn on_navigation(self: &Arc<Self>, event: RawEvent) {
+    fn on_document(self: &Arc<Self>, event: RawEvent) {
         let method = event.method.as_str();
         let decoded = match method {
+            LogEntryEvent::METHOD => {
+                match decode::<LogEntryEvent>(event.params) {
+                    Ok(entry) => self.on_log(entry),
+                    Err(error) => tracing::warn!("undecodable {method} event: {error}"),
+                }
+                return;
+            }
             NavigationStartedEvent::METHOD => {
                 decode::<NavigationStartedEvent>(event.params).map(|started| {
                     (
@@ -752,10 +817,17 @@ impl EventHub {
     }
 
     fn on_context_created(self: &Arc<Self>, event: ContextCreated) {
-        if let Some(parent) = &event.0.parent {
-            self.lock()
-                .parents
-                .insert(event.0.context.clone(), parent.clone());
+        {
+            let mut state = self.lock();
+            match &event.0.parent {
+                Some(parent) => {
+                    state
+                        .parents
+                        .insert(event.0.context.clone(), parent.clone());
+                }
+                // A new tab opens in front, whoever opened it.
+                None => state.front = Some(event.0.context.clone()),
+            }
         }
         publish(&self.created_tx, event);
     }
@@ -764,6 +836,9 @@ impl EventHub {
         let mut state = self.lock();
         state.parents.remove(&event.0.context);
         state.pages.remove(&event.0.context);
+        if state.front.as_ref() == Some(&event.0.context) {
+            state.front = None;
+        }
     }
 }
 

@@ -784,40 +784,56 @@
         return overflow === 'hidden' || overflow === 'clip';
     }
 
-    // Run `scroll`, then put back every offset a person could not have changed:
-    // on each axis, every box around `el` that clips without scrolling, and the
-    // page itself when its overflow is locked, as an open modal locks it. A
-    // scroll such a box would need leaves the target out of reach, and the
-    // checks that follow report it rather than act on a screen no person sees.
-    function scrollAsAPerson(el, scroll) {
-        const root = document.documentElement;
-        const rootStyle = getComputedStyle(root);
-        const bodyStyle = document.body ? getComputedStyle(document.body) : rootStyle;
-        // The body's overflow is the page's when the root leaves its own visible.
-        const propagates = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
-        const pageStyle = propagates ? bodyStyle : rootStyle;
-        const page = {
-            x: locksScroll(pageStyle.overflowX),
-            y: locksScroll(pageStyle.overflowY),
-            left: window.scrollX,
-            top: window.scrollY,
-        };
+    // Every offset a person could not change around `el`: on each axis, every
+    // box that clips without scrolling, and the page itself when its overflow is
+    // locked, as an open modal locks it. The walk climbs through each
+    // same-origin frame, since a browser carries a frame's scroll out into the
+    // page around it.
+    function lockedOffsets(el) {
         const held = [];
-        for (let box = el.parentElement; box && box !== root; box = box.parentElement) {
-            if (propagates && box === document.body) break;
-            const style = getComputedStyle(box);
-            const x = locksScroll(style.overflowX), y = locksScroll(style.overflowY);
-            if (x || y) held.push({ box, x, y, left: box.scrollLeft, top: box.scrollTop });
+        for (let node = el; node; ) {
+            const doc = node.ownerDocument;
+            const view = doc.defaultView;
+            if (!view) break;
+            const root = doc.documentElement;
+            const rootStyle = view.getComputedStyle(root);
+            const bodyStyle = doc.body ? view.getComputedStyle(doc.body) : rootStyle;
+            // The body's overflow is the page's when the root leaves its own visible.
+            const propagates = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
+            const pageStyle = propagates ? bodyStyle : rootStyle;
+            const pageX = locksScroll(pageStyle.overflowX), pageY = locksScroll(pageStyle.overflowY);
+            if (pageX || pageY) held.push({ view, x: pageX, y: pageY, left: view.scrollX, top: view.scrollY });
+            for (let box = node.parentElement; box && box !== root; box = box.parentElement) {
+                if (propagates && box === doc.body) break;
+                const style = view.getComputedStyle(box);
+                const x = locksScroll(style.overflowX), y = locksScroll(style.overflowY);
+                if (x || y) held.push({ box, x, y, left: box.scrollLeft, top: box.scrollTop });
+            }
+            // A page across an origin boundary is guarded by its own pass. WebKit
+            // logs reading `frameElement` there as the page's error, so the
+            // parent's origin is checked first where the browser lists it.
+            const ancestors = view.location.ancestorOrigins;
+            if (ancestors && ancestors.length && ancestors[0] !== view.location.origin) break;
+            node = view.frameElement;
         }
+        return held;
+    }
+
+    // Run `scroll`, then put back every offset `lockedOffsets` holds. A scroll
+    // such a box would need leaves the target out of reach, and the checks that
+    // follow report it rather than act on a screen no person sees.
+    function scrollAsAPerson(el, scroll) {
+        const held = lockedOffsets(el);
         try {
             scroll();
         } finally {
             for (const lock of held) {
+                if (lock.view) {
+                    lock.view.scrollTo(lock.x ? lock.left : lock.view.scrollX, lock.y ? lock.top : lock.view.scrollY);
+                    continue;
+                }
                 if (lock.x) lock.box.scrollLeft = lock.left;
                 if (lock.y) lock.box.scrollTop = lock.top;
-            }
-            if (page.x || page.y) {
-                window.scrollTo(page.x ? page.left : window.scrollX, page.y ? page.top : window.scrollY);
             }
         }
     }
@@ -1151,30 +1167,45 @@
     }
 
     // ── drag and drop ─────────────────────────────────────────────────────
-    // Drivers other than Chromium's BiDi never start an HTML5 drag from WebDriver
-    // input, and none carries one across frames; these fire the drag events in the
-    // pages instead, with the data copied between frames.
+    // Only Chromium's BiDi carries an HTML5 drag from WebDriver input to its drop,
+    // and no driver carries one across frames; elsewhere these fire the drag
+    // events in the pages instead, with the data copied between frames.
     function dragSource(el) {
         return el.closest('[draggable="true"]');
     }
 
-    // A native drag counts only once it is delivered: Firefox starts one from
-    // WebDriver input and then never delivers its drop or dragend. The trusted
-    // drop counts as well as the dragend: a page that re-renders its source on
-    // drop detaches it, and a detached source's dragend never reaches the window.
-    function watchDrag() {
-        const previous = window.__ondayNativeDrag;
-        if (previous && previous.seen) {
-            for (const type of ['dragstart', 'drop', 'dragend']) window.removeEventListener(type, previous.seen, { capture: true });
-        }
-        const state = { started: false, ended: false, seen: null };
+    // A native drag counts only once it is delivered. The trusted drop counts as
+    // well as the dragend: a page that re-renders its source on drop detaches it,
+    // and a detached source's dragend never reaches the window. Where the driver
+    // cannot carry the drag (`carried` false), the browser's dragstart is
+    // cancelled before the page sees it: Firefox starts one and ends it at once,
+    // with no drop.
+    function watchDrag(carried) {
+        unwatchDrag();
+        const state = { started: false, ended: false, seen: null, cancel: null };
         state.seen = (event) => {
             if (!event.isTrusted) return;
             if (event.type === 'dragstart') state.started = true;
             else state.ended = true;
         };
         for (const type of ['dragstart', 'drop', 'dragend']) window.addEventListener(type, state.seen, { capture: true });
+        if (!carried) {
+            state.cancel = (event) => {
+                if (!event.isTrusted) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            };
+            window.addEventListener('dragstart', state.cancel, { capture: true });
+        }
         window.__ondayNativeDrag = state;
+    }
+
+    function unwatchDrag() {
+        const previous = window.__ondayNativeDrag;
+        if (!previous) return;
+        for (const type of ['dragstart', 'drop', 'dragend']) window.removeEventListener(type, previous.seen, { capture: true });
+        if (previous.cancel) window.removeEventListener('dragstart', previous.cancel, { capture: true });
+        window.__ondayNativeDrag = null;
     }
 
     // Whether a trusted drag started, and whether it ended within `waitMs`.
@@ -1287,6 +1318,16 @@
         };
     }
 
+    // The typing state once the page has had a frame to answer a click: a field
+    // that hands focus on from its own focus handler does so in a task of its own.
+    // A frame and then a timer, which runs after any zero timer the click's
+    // focus handlers queued: a focus move in either comes before the read.
+    async function settledTypingState(el) {
+        await nextFrame();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return typingState(el);
+    }
+
     function fillDirect(el, value) {
         if (el.tagName !== 'INPUT' || !DIRECT_TYPES.has((el.type || '').toLowerCase())) return false;
         el.focus();
@@ -1332,8 +1373,9 @@
         };
     }
 
-    // ── classic-protocol capture (BiDi sessions use native events) ─────────
-    function installCapture() {
+    // ── in-page capture, for drivers that send no live console or network events ─
+    // `console` is false where the driver sends console events but no network ones.
+    function installCapture({ console: withConsole }) {
         if (window.__ondayCapture) return false;
         window.__ondayCapture = true;
         const restore = (key) => {
@@ -1351,6 +1393,19 @@
             try { sessionStorage.setItem(kind === 'console' ? '__ondayConsole' : '__ondayNetwork', JSON.stringify(buffer)); } catch (e) { /* quota or privacy mode */ }
         };
         window.__ondayBuffers = buffers;
+        // A leaving document fails its requests between `beforeunload` and
+        // `pagehide`, in WebKit with the message any failure gets. Marked only at
+        // `pagehide`, so a navigation the page cancels marks nothing.
+        let leavingSince = null;
+        window.addEventListener('beforeunload', () => { leavingSince = Date.now(); }, true);
+        window.addEventListener('pagehide', () => {
+            if (leavingSince === null) return;
+            for (const entry of buffers.console) if (entry.time >= leavingSince) entry.leaving = true;
+            for (const entry of buffers.network) {
+                if (entry.error !== null && entry.time + entry.durationMs >= leavingSince) entry.leaving = true;
+            }
+            window.__ondayPersist();
+        }, true);
         window.__ondayPersist = () => {
             try {
                 sessionStorage.setItem('__ondayConsole', JSON.stringify(buffers.console));
@@ -1362,22 +1417,25 @@
             if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
             return String(a);
         };
-        for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
-            const original = console[level];
-            console[level] = function (...args) {
-                record('console', { level: level === 'log' ? 'info' : level, text: args.map(fmt).join(' '), time: Date.now() });
-                return original.apply(console, args);
-            };
+        if (withConsole) {
+            for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+                const original = console[level];
+                console[level] = function (...args) {
+                    record('console', { level: level === 'log' ? 'info' : level, text: args.map(fmt).join(' '), time: Date.now() });
+                    return original.apply(console, args);
+                };
+            }
+            window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now() }));
+            window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now() }));
         }
-        window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now() }));
-        window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now() }));
         const originalFetch = window.fetch;
         window.fetch = function (input, init) {
             const method = ((init && init.method) || (typeof input === 'object' && input.method) || 'GET').toUpperCase();
             const url = typeof input === 'string' ? input : (input && input.url) || String(input);
             const started = Date.now();
             return originalFetch.apply(window, arguments).then((res) => {
-                record('network', { method, url: res.url || url, status: res.status, error: null, durationMs: Date.now() - started, time: started });
+                const headers = [...res.headers].map(([name, value]) => ({ name, value }));
+                record('network', { method, url: res.url || url, status: res.status, error: null, durationMs: Date.now() - started, time: started, headers });
                 return res;
             }, (err) => {
                 record('network', { method, url, status: null, error: String(err), durationMs: Date.now() - started, time: started });
@@ -1397,6 +1455,10 @@
                 this.addEventListener('loadend', () => record('network', {
                     method: meta.method, url: this.responseURL || meta.url, status: this.status || null,
                     error: this.status ? null : 'request failed', durationMs: Date.now() - started, time: started,
+                    headers: this.getAllResponseHeaders().split('\r\n').flatMap((line) => {
+                        const colon = line.indexOf(':');
+                        return colon > 0 ? [{ name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() }] : [];
+                    }),
                 }));
             }
             return send.apply(this, arguments);
@@ -1435,6 +1497,7 @@
         endHitGuard,
         dragSource,
         watchDrag,
+        unwatchDrag,
         nativeDrag,
         startDrag,
         dropAt,
@@ -1442,6 +1505,7 @@
         clearForTyping,
         fillDirect,
         typingState,
+        settledTypingState,
         selectOptions,
         info,
         describe,

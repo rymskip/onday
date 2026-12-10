@@ -38,7 +38,7 @@ pub enum LocalValue {
         value: bool,
     },
     Number {
-        value: i64,
+        value: serde_json::Number,
     },
     Null,
     Array {

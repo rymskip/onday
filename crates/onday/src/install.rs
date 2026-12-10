@@ -38,6 +38,41 @@ pub fn cached_drivers(engine: Engine) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The minidriver of the newest WebKit build in [`drivers_dir`], each unpacked
+/// from <https://webkit.org/build-archives/> as `webkit-<build>/Release`.
+pub fn cached_minidriver() -> Result<Option<PathBuf>> {
+    newest_minidriver(&drivers_dir())
+}
+
+fn newest_minidriver(dir: &Path) -> Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read the drivers directory {}", dir.display()));
+        }
+    };
+    let mut newest: Option<(u64, PathBuf)> = None;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read the drivers directory {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(build) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("webkit-"))
+            .and_then(|build| build.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let binary = entry.path().join("Release").join("minidriver");
+        if binary.is_file() && newest.as_ref().is_none_or(|(best, _)| build > *best) {
+            newest = Some((build, binary));
+        }
+    }
+    Ok(newest.map(|(_, binary)| binary))
+}
+
 /// The driver matching the local browser (`executable`, or the one the driver
 /// discovers), downloaded first when the cache lacks it. It opens and closes
 /// one headless session, which is how the version is resolved.
@@ -83,7 +118,7 @@ pub(crate) fn manager_for(engine: Engine) -> WebDriverManagerBuilder {
     let builder = WebDriverManager::builder().cache_dir(drivers_dir());
     match engine {
         Engine::Firefox => builder.latest(),
-        Engine::Chromium | Engine::Webkit => builder,
+        Engine::Chromium | Engine::Webkit | Engine::Safari => builder,
     }
 }
 
@@ -91,6 +126,46 @@ fn driver_binary(engine: Engine) -> Option<&'static str> {
     match engine {
         Engine::Chromium => Some("chromedriver"),
         Engine::Firefox => Some("geckodriver"),
-        Engine::Webkit => None,
+        Engine::Webkit | Engine::Safari => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newest_minidriver;
+
+    #[test]
+    fn the_newest_unpacked_build_with_a_minidriver_wins() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("onday-minidriver-{}", std::process::id()));
+        for (name, with_driver) in [
+            ("webkit-100", true),
+            ("webkit-300", true),
+            ("webkit-400", false),
+            ("webkit-latest", true),
+            ("chromedriver", true),
+        ] {
+            let release = dir.join(name).join("Release");
+            std::fs::create_dir_all(&release)?;
+            if with_driver {
+                std::fs::write(release.join("minidriver"), "")?;
+            }
+        }
+        let found = newest_minidriver(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let expected = dir.join("webkit-300").join("Release").join("minidriver");
+        let found = found?;
+        anyhow::ensure!(
+            found.as_ref() == Some(&expected),
+            "found {found:?}, not {expected:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_drivers_directory_is_no_build() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("onday-no-drivers-{}", std::process::id()));
+        let found = newest_minidriver(&dir)?;
+        anyhow::ensure!(found.is_none(), "found {found:?} with no drivers directory");
+        Ok(())
     }
 }

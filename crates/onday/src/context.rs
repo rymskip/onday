@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use thirtyfour::bidi::UserContextId;
 use thirtyfour::bidi::modules::browser::{
     DownloadBehavior, RemoveUserContext, SetDownloadBehavior,
@@ -45,6 +45,34 @@ impl Default for ContextOptions {
             base_url: None,
         }
     }
+}
+
+impl ContextOptions {
+    /// Where a `goto` of `url` leads: a URL naming its own scheme, as `about:blank`
+    /// and `data:` URLs do, is absolute; anything else is relative to `base_url`.
+    pub(crate) fn resolve(&self, url: &str) -> String {
+        match &self.base_url {
+            Some(base) if !has_scheme(url) => format!(
+                "{}/{}",
+                base.trim_end_matches('/'),
+                url.trim_start_matches('/')
+            ),
+            Some(_) | None => url.to_string(),
+        }
+    }
+}
+
+/// Whether `url` opens with a scheme: a letter, then letters, digits, `+`, `-`
+/// or `.` up to a colon (RFC 3986, section 3.1).
+fn has_scheme(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let mut characters = scheme.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|rest| rest.is_ascii_alphanumeric() || matches!(rest, '+' | '-' | '.'))
 }
 
 impl std::fmt::Debug for ContextOptions {
@@ -108,6 +136,14 @@ impl BrowserContext {
         owns_session: bool,
         options: ContextOptions,
     ) -> Result<BrowserContext> {
+        if let (Some(dir), false) = (&options.downloads_dir, session.coverage.directed_downloads) {
+            bail!(
+                "{} over {} keeps downloads where its driver puts them, not in {}",
+                browser.engine,
+                session.protocol(),
+                dir.display()
+            );
+        }
         let hooks = options.hooks.clone().unwrap_or_else(hooks::global);
         let mut scripts: Vec<String> = hooks
             .init_scripts()
@@ -129,6 +165,30 @@ impl BrowserContext {
                 owns_session,
             }),
         };
+        if let (Some(bidi), false) = (
+            &context.inner.session.bidi,
+            context.inner.session.coverage.live_network,
+        ) {
+            bidi.send(AddPreloadScript {
+                function_declaration: js::network_capture_preload(),
+                contexts: None,
+                user_contexts: Some(vec![context.inner.user_context_id()]),
+            })
+            .await
+            .context("capture the network in every document")?;
+        }
+        if let (Some(bidi), true) = (
+            &context.inner.session.bidi,
+            context.inner.browser.engine.defers_scheduled_navigations(),
+        ) {
+            bidi.send(AddPreloadScript {
+                function_declaration: js::leaving_preload(),
+                contexts: None,
+                user_contexts: Some(vec![context.inner.user_context_id()]),
+            })
+            .await
+            .context("record the navigations documents ask for")?;
+        }
         for script in scripts {
             context.add_init_script(&script).await?;
         }
@@ -329,7 +389,10 @@ impl BrowserContext {
         }
     }
 
-    /// Add cookies. On Classic the current page must already be on the cookie's domain.
+    /// Add cookies. On Classic the current page must already be on the cookie's
+    /// domain. Over BiDi a browser without
+    /// [`Coverage::remote_host_cookies`](crate::Coverage) refuses a domain
+    /// without a leading dot, which it would keep for every subdomain too.
     pub async fn add_cookies(&self, cookies: Vec<Cookie>) -> Result<()> {
         for cookie in cookies {
             match &self.inner.session.bidi {
@@ -338,6 +401,14 @@ impl BrowserContext {
                         .domain
                         .clone()
                         .with_context(|| format!("cookie {} needs a domain", cookie.name))?;
+                    if !self.inner.session.coverage.remote_host_cookies && names_one_host(&domain) {
+                        bail!(
+                            "cookie {} cannot be kept to {domain} alone: this browser keeps a \
+                             cookie set for a domain on its subdomains too. Name .{domain} for \
+                             that, or use Page::add_host_cookies on a page at {domain}",
+                            cookie.name
+                        );
+                    }
                     bidi.send(SetCookie {
                         cookie: PartialCookie {
                             name: cookie.name.clone(),
@@ -413,5 +484,50 @@ impl BrowserContext {
             page.close().await?;
         }
         Ok(())
+    }
+}
+
+/// Whether a cookie domain names one host, as a domain without a leading dot
+/// does unless it is an address, which only ever matches itself.
+fn names_one_host(domain: &str) -> bool {
+    !domain.starts_with('.')
+        && domain
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContextOptions, names_one_host};
+
+    #[test]
+    fn a_url_naming_its_scheme_ignores_the_base() {
+        let options = ContextOptions {
+            base_url: Some("http://app.localhost/".to_string()),
+            ..ContextOptions::default()
+        };
+        assert_eq!(options.resolve("about:blank"), "about:blank");
+        assert_eq!(options.resolve("data:text/html,hi"), "data:text/html,hi");
+        assert_eq!(
+            options.resolve("https://other.test/x"),
+            "https://other.test/x"
+        );
+        assert_eq!(options.resolve("/login"), "http://app.localhost/login");
+        assert_eq!(
+            options.resolve("login?next=a:b"),
+            "http://app.localhost/login?next=a:b"
+        );
+        assert_eq!(ContextOptions::default().resolve("/login"), "/login");
+    }
+
+    #[test]
+    fn only_a_dotless_name_is_one_host() {
+        assert!(names_one_host("localhost"));
+        assert!(names_one_host("auth.localhost"));
+        assert!(!names_one_host(".localhost"));
+        assert!(!names_one_host("127.0.0.1"));
+        assert!(!names_one_host("[::1]"));
     }
 }

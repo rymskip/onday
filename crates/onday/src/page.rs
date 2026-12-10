@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,18 +16,24 @@ use thirtyfour::bidi::modules::browsing_context::{
 use thirtyfour::bidi::modules::network::{AddIntercept, InterceptPhase, RemoveIntercept};
 use thirtyfour::bidi::modules::script::{GetRealms, Target};
 use thirtyfour::bidi::{BidiError, BrowsingContextId, Empty};
-use thirtyfour::error::WebDriverErrorInner;
+use thirtyfour::error::{WebDriverError, WebDriverErrorInner};
 use thirtyfour::{WebDriver, WebElement, WindowHandle};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
 use crate::context::{BrowserContext, ContextInner};
-use crate::events::{ConsoleMessage, Dialog, DialogPolicy, LoadPhase, NetworkEntry, PageEvents};
+use crate::cookie::Cookie;
+use crate::engine::Engine;
+use crate::events::{
+    ConsoleMessage, Dialog, DialogPolicy, Header, LoadPhase, NavigationState, NetworkEntry,
+    PageEvents,
+};
 use crate::frame::{Frame, FrameRegistry, FrameTarget};
 use crate::hooks::AppHooks;
 use crate::js;
 use crate::keys::{Chord, key_value, parse_chord};
-use crate::launch::Protocol;
+use crate::launch::{PageLoadStrategy, Protocol};
 use crate::locator::Locator;
 use crate::navigation::NavigationWatch;
 use crate::poll::{Backoff, poll_until};
@@ -37,9 +43,29 @@ use crate::proto::{
     SetFiles, SharedRef, SourceActions, WheelAction,
 };
 use crate::route::RouteHandler;
+use crate::shot::{PixelEdges, crop};
 
 /// Default budget for actions and waits.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The window's outer size, its layout viewport, and how much of that
+/// viewport sits inside the window on screen, all in CSS pixels.
+#[derive(Deserialize)]
+struct WindowFit {
+    layout: (u32, u32),
+    outer: (u32, u32),
+    shown: (u32, u32),
+}
+
+impl WindowFit {
+    /// How far the window falls short of showing its viewport on each axis.
+    fn shortfall(&self) -> (u32, u32) {
+        (
+            self.layout.0.saturating_sub(self.shown.0),
+            self.layout.1.saturating_sub(self.shown.1),
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageTarget {
@@ -59,20 +85,65 @@ pub(crate) struct Hit {
     pub(crate) outside: bool,
 }
 
-/// An element and a point of it in its frame's viewport. Classic drivers disagree on
-/// which viewport a frame's coordinates mean, so Classic pointer moves are expressed
-/// relative to this element instead, which the spec pins down.
+/// An element and a point of it, in its frame's viewport and in the top-level one.
+/// Drivers map a frame's coordinates unreliably: Classic ones disagree on which
+/// viewport they mean, and Firefox over BiDi drops the transforms around an
+/// in-process frame. So Classic moves are offset from this element, which the
+/// spec pins down, and BiDi moves are carried into the top-level viewport.
 #[derive(Clone, Copy)]
 pub(crate) struct Anchor<'a> {
     pub(crate) element: &'a ElementRef,
-    pub(crate) horizontal: i64,
-    pub(crate) vertical: i64,
+    pub(crate) local: (i64, i64),
+    pub(crate) top: (i64, i64),
 }
 
-/// Where a click lands: `(x, y)` in `frame`'s viewport, anchored for Classic input.
+/// What a pointer move's coordinates are measured in.
+#[derive(Clone, Copy)]
+pub(crate) enum PointerOrigin<'a> {
+    /// The top-level viewport.
+    Viewport,
+    /// The viewport of the anchor's frame.
+    Element(Anchor<'a>),
+}
+
+impl PointerOrigin<'_> {
+    fn frame(&self) -> Frame {
+        match self {
+            PointerOrigin::Viewport => Frame::top(),
+            PointerOrigin::Element(anchor) => anchor.element.frame.clone(),
+        }
+    }
+}
+
+/// Carry a move measured in `anchor`'s frame into the top-level viewport, by the
+/// offset `anchor` places that frame at.
+fn to_top_level(action: PointerAction, anchor: Anchor<'_>) -> Result<PointerAction> {
+    let PointerAction::Move {
+        horizontal,
+        vertical,
+        origin,
+    } = action
+    else {
+        return Ok(action);
+    };
+    let shift = |local: i64, anchor_local: i64, anchor_top: i64| {
+        anchor_top
+            .checked_sub(anchor_local)
+            .and_then(|offset| local.checked_add(offset))
+            .ok_or_else(|| {
+                anyhow!("pointer move ({horizontal}, {vertical}) overflows the viewport")
+            })
+    };
+    Ok(PointerAction::Move {
+        horizontal: shift(horizontal, anchor.local.0, anchor.top.0)?,
+        vertical: shift(vertical, anchor.local.1, anchor.top.1)?,
+        origin,
+    })
+}
+
+/// Where a click lands: `(x, y)` measured from `origin`.
 pub(crate) struct ClickPoint<'a> {
-    pub(crate) frame: &'a Frame,
-    pub(crate) anchor: Option<Anchor<'a>>,
+    pub(crate) origin: PointerOrigin<'a>,
     pub(crate) horizontal: i64,
     pub(crate) vertical: i64,
 }
@@ -194,6 +265,7 @@ pub(crate) enum JsArg {
     Str(String),
     Bool(bool),
     Int(i64),
+    Num(f64),
     Null,
     Strs(Vec<String>),
     El(ElementRef),
@@ -206,7 +278,12 @@ impl JsArg {
                 value: value.clone(),
             },
             JsArg::Bool(value) => LocalValue::Boolean { value: *value },
-            JsArg::Int(value) => LocalValue::Number { value: *value },
+            JsArg::Int(value) => LocalValue::Number {
+                value: serde_json::Number::from(*value),
+            },
+            JsArg::Num(value) => LocalValue::Number {
+                value: finite(*value)?,
+            },
             JsArg::Null => LocalValue::Null,
             JsArg::Strs(values) => LocalValue::Array {
                 value: values
@@ -236,6 +313,7 @@ impl JsArg {
             JsArg::Str(value) => serde_json::to_value(value).context("serialize script argument"),
             JsArg::Bool(value) => serde_json::to_value(value).context("serialize script argument"),
             JsArg::Int(value) => serde_json::to_value(value).context("serialize script argument"),
+            JsArg::Num(value) => Ok(serde_json::Value::Number(finite(*value)?)),
             JsArg::Null => serde_json::to_value(()).context("serialize script argument"),
             JsArg::Strs(values) => {
                 serde_json::to_value(values).context("serialize script argument")
@@ -291,7 +369,8 @@ impl MouseButton {
 /// What to capture.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScreenshotOptions {
-    /// The whole scrollable document rather than the viewport (BiDi only).
+    /// The whole scrollable document rather than the viewport, where
+    /// [`Coverage::full_page_screenshots`](crate::Coverage::full_page_screenshots) allows it.
     pub full_page: bool,
 }
 
@@ -307,6 +386,16 @@ pub(crate) struct PageInner {
     devtools: OnceLock<bool>,
     timeout: Mutex<Duration>,
     closed: AtomicBool,
+    /// The task draining the page's capture to live receivers (see [`Page::pump_capture`]).
+    pump: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PageInner {
+    pub(crate) fn lock_pump(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.pump
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// A tab in a [`BrowserContext`](crate::BrowserContext).
@@ -344,6 +433,8 @@ struct CapturedConsole {
     level: String,
     text: String,
     time: u64,
+    #[serde(default)]
+    leaving: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,6 +446,11 @@ struct CapturedRequest {
     error: Option<String>,
     duration_ms: u64,
     time: u64,
+    /// The response's headers, as far as the page may read them.
+    #[serde(default)]
+    headers: Vec<Header>,
+    #[serde(default)]
+    leaving: bool,
 }
 
 impl Page {
@@ -373,10 +469,15 @@ impl Page {
                 devtools: OnceLock::new(),
                 timeout: Mutex::new(DEFAULT_TIMEOUT),
                 closed: AtomicBool::new(false),
+                pump: Mutex::new(None),
             }),
         };
-        if let Some((width, height)) = page.context.options.viewport {
-            page.set_viewport(width, height).await?;
+        match page.context.options.viewport {
+            Some((width, height)) => page.set_viewport(width, height).await?,
+            None if page.context.browser.engine.hit_tests_input_at_the_window() => {
+                page.fit_window_to_layout().await?;
+            }
+            None => {}
         }
         Ok(page)
     }
@@ -385,6 +486,14 @@ impl Page {
 
     pub fn protocol(&self) -> Protocol {
         self.context.session.protocol()
+    }
+
+    /// Whether the driver carries an HTML5 drag from pointer input to its drop.
+    pub(crate) fn carries_native_drags(&self) -> bool {
+        match self.context.browser.engine {
+            Engine::Chromium => self.protocol() == Protocol::Bidi,
+            Engine::Firefox | Engine::Webkit | Engine::Safari => false,
+        }
     }
 
     /// The context this tab belongs to, which holds its sibling tabs and its
@@ -421,6 +530,56 @@ impl Page {
         }
         drop(current);
         Ok(self.driver())
+    }
+
+    /// Set `cookies` for this page's current host alone, as a server's cookie
+    /// without a `Domain` attribute is: a subdomain does not get them. Each
+    /// cookie leaves its domain unset; the page's host is its domain.
+    pub async fn add_host_cookies(&self, cookies: Vec<Cookie>) -> Result<()> {
+        if let Some(named) = cookies.iter().find(|cookie| cookie.domain.is_some()) {
+            bail!(
+                "cookie {} names a domain, but a host cookie takes the page's host",
+                named.name
+            );
+        }
+        if self.context.session.coverage.remote_host_cookies {
+            let url = self.url().await?;
+            let host = url
+                .parse::<http::Uri>()
+                .with_context(|| format!("read the host of {url}"))?
+                .host()
+                .map(String::from)
+                .with_context(|| format!("{url} names no host to keep cookies to"))?;
+            return self
+                .context()
+                .add_cookies(
+                    cookies
+                        .into_iter()
+                        .map(|cookie| Cookie {
+                            domain: Some(host.clone()),
+                            ..cookie
+                        })
+                        .collect(),
+                )
+                .await;
+        }
+        // WebKit's driver keeps a Classic cookie to the page's host only when its
+        // domain is empty, and refuses one that leaves the field out.
+        let domain = match self.context.browser.engine {
+            Engine::Webkit | Engine::Safari => Some(String::new()),
+            Engine::Chromium | Engine::Firefox => None,
+        };
+        let driver = self.driver_on_tab().await?;
+        for cookie in cookies {
+            let name = cookie.name.clone();
+            let mut classic = thirtyfour::Cookie::from(cookie);
+            classic.domain = domain.clone();
+            driver
+                .add_cookie(classic)
+                .await
+                .with_context(|| format!("add cookie {name} for this page's host"))?;
+        }
+        Ok(())
     }
 
     /// Minimize the window this page's tab lives in.
@@ -503,21 +662,19 @@ impl Page {
 
     /// Navigate to `url` (relative URLs resolve against the context's `base_url`).
     pub async fn goto(&self, url: &str, wait: WaitUntil) -> Result<()> {
-        let url = match (&self.context.options.base_url, url.contains("://")) {
-            (Some(base), false) => format!(
-                "{}/{}",
-                base.trim_end_matches('/'),
-                url.trim_start_matches('/')
-            ),
-            _ => url.to_string(),
-        };
+        let url = self.context.options.resolve(url);
         let ready = match wait {
             WaitUntil::Ready => self.hooks().ready_script(),
             WaitUntil::Commit | WaitUntil::DomContentLoaded | WaitUntil::Load => None,
         };
-        if ready.is_some() {
-            self.stamp_navigation().await;
-        }
+        let classic = matches!(self.inner.target, PageTarget::Classic(_));
+        // The document being left, stamped so a readiness poll cannot read it and,
+        // over Classic, so a navigation that never left it is told apart.
+        let left = if ready.is_some() || classic {
+            self.stamp_navigation().await
+        } else {
+            None
+        };
         match &self.inner.target {
             PageTarget::Bidi(context) => {
                 let wanted = load_phase(wait, ready.is_some());
@@ -539,7 +696,12 @@ impl Page {
                 let reply = match sent {
                     Ok(reply) => reply,
                     Err(error) => {
-                        let error = match watch.interruption(&url) {
+                        let grace = if self.context.browser.engine.reports_interruptions_late() {
+                            INTERRUPTION_GRACE
+                        } else {
+                            Duration::ZERO
+                        };
+                        let error = match watch.interruption(&url, grace).await {
                             Some(interrupted) => error.context(interrupted),
                             None => error,
                         };
@@ -566,10 +728,54 @@ impl Page {
                     .await
                     .with_context(|| format!("navigate to {url}"))?;
                 drop(window);
-                self.fail_on_error_page()
-                    .await
-                    .with_context(|| format!("navigate to {url}"))?;
+                // Safari answers "no such window" while a navigation the document
+                // asked for during its load swaps it for the next one.
+                let started = Instant::now();
+                loop {
+                    let outcome = match self.classic_navigation_outcome(left.as_deref(), &url).await
+                    {
+                        Ok(ClassicDeparture::Left) => {
+                            self.classic_document_settled().await.map(|settled| {
+                                if settled {
+                                    ClassicArrival::Settled
+                                } else {
+                                    ClassicArrival::Loading
+                                }
+                            })
+                        }
+                        Ok(ClassicDeparture::Pending) => Ok(ClassicArrival::Leaving),
+                        Err(error) => Err(error),
+                    };
+                    let waiting = started.elapsed() < self.default_timeout();
+                    match outcome {
+                        Ok(ClassicArrival::Settled) => break,
+                        Ok(ClassicArrival::Loading | ClassicArrival::Leaving) if waiting => {}
+                        Ok(ClassicArrival::Loading) => bail!(
+                            "the navigation to {url} reached a document that never finished loading"
+                        ),
+                        Ok(ClassicArrival::Leaving) => bail!(
+                            "the navigation to {url} never left {}",
+                            left.as_deref().unwrap_or("the document it started on")
+                        ),
+                        Err(error) if waiting && window_between_documents(&error) => {
+                            tracing::debug!(
+                                "the window was between documents after navigating to {url}: {error:#}"
+                            );
+                        }
+                        Err(error) => {
+                            return Err(error).with_context(|| format!("navigate to {url}"));
+                        }
+                    }
+                    tokio::time::sleep(Backoff::FAST.start).await;
+                }
             }
+        }
+        if let Some(left) = &left
+            && moves_within(left, &url)
+        {
+            self.unstamp_navigation()
+                .await
+                .with_context(|| format!("navigate to {url}"))?;
         }
         if let Some(script) = ready {
             self.wait_for_ready(&script, self.default_timeout()).await?;
@@ -582,19 +788,49 @@ impl Page {
     async fn settle_navigation(&self, since: u64, wanted: LoadPhase) -> Result<()> {
         let mut navigation = self.inner.events.navigation.subscribe();
         let timeout = self.default_timeout();
-        let settled = tokio::time::timeout(timeout, async {
-            navigation
-                .wait_for(|state| {
-                    state.started > since
-                        && (state.phase.reached(wanted) || state.phase == LoadPhase::Failed)
-                })
-                .await
-                .map(|state| state.clone())
-        })
-        .await;
+        let settled: Result<Result<NavigationState>, tokio::time::error::Elapsed> =
+            tokio::time::timeout(timeout, async {
+                let mut since = since;
+                loop {
+                    let state = navigation
+                        .wait_for(|state| {
+                            state.started > since
+                                && (state.phase.reached(wanted) || state.phase == LoadPhase::Failed)
+                        })
+                        .await
+                        .map(|state| state.clone())
+                        .context("the page's navigation events stopped")?;
+                    if state.phase == LoadPhase::Failed
+                        || !self.context.browser.engine.defers_scheduled_navigations()
+                    {
+                        return Ok(state);
+                    }
+                    match self.leaving_for().await {
+                        Ok(None) => return Ok(state),
+                        Ok(Some(url)) => {
+                            tracing::debug!(
+                                "{} asked to navigate to {url} while loading",
+                                state.url
+                            );
+                        }
+                        // The document went away under the call: a newer navigation replaced it.
+                        Err(error)
+                            if self.inner.events.navigation.borrow().started > state.started =>
+                        {
+                            tracing::debug!(
+                                "{} was replaced while asked where it goes: {error:#}",
+                                state.url
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    since = state.started;
+                }
+            })
+            .await;
         let state = match settled {
             Ok(Ok(state)) => state,
-            Ok(Err(closed)) => return Err(closed).context("the page's navigation events stopped"),
+            Ok(Err(error)) => return Err(error),
             Err(_) => {
                 let state = self.inner.events.navigation.borrow();
                 bail!(
@@ -610,14 +846,76 @@ impl Page {
         Ok(())
     }
 
-    /// Chromium over Classic reports a failed navigation as done and shows its own
-    /// error page instead, so a document on that page is the failure.
+    /// Where the top document asked to navigate to, for a browser that starts
+    /// such a navigation only after the document's load.
+    async fn leaving_for(&self) -> Result<Option<String>> {
+        self.evaluate_in(
+            &Frame::top(),
+            World::Page,
+            &format!("window.{} ?? null", js::LEAVING_FOR),
+            Vec::new(),
+        )
+        .await
+        .context("ask the document where it navigates")
+    }
+
+    /// Whether a Classic navigation from the document at `left` to `url` has left
+    /// it, or failed. A failed navigation can be reported as done while the
+    /// document it never left is still current: WebKit's keeps it, Safari's
+    /// replaces it with its error page a moment later. So that is checked before
+    /// the error page, which may not be there yet. Under the `none` page-load
+    /// strategy Navigate To answers before the browser leaves the document, so
+    /// there a current one is still on its way out.
+    async fn classic_navigation_outcome(
+        &self,
+        left: Option<&str>,
+        url: &str,
+    ) -> Result<ClassicDeparture> {
+        if let Some(left) = left.filter(|left| !moves_within(left, url))
+            && self.navigation_stamped().await?
+        {
+            return match self.context.browser.options.page_load_strategy {
+                PageLoadStrategy::None => Ok(ClassicDeparture::Pending),
+                PageLoadStrategy::Normal | PageLoadStrategy::Eager => {
+                    bail!("the navigation to {url} never left {left}")
+                }
+            };
+        }
+        self.fail_on_error_page().await?;
+        Ok(ClassicDeparture::Left)
+    }
+
+    /// Whether the document the window shows has reached what the page-load
+    /// strategy promised. WebKit's Navigate To can return on a document that a
+    /// navigation it asked for while parsing replaces before it loads.
+    async fn classic_document_settled(&self) -> Result<bool> {
+        if !self.context.browser.engine.defers_scheduled_navigations() {
+            return Ok(true);
+        }
+        let states = match self.context.browser.options.page_load_strategy {
+            PageLoadStrategy::Normal => "['complete']",
+            PageLoadStrategy::Eager => "['interactive', 'complete']",
+            PageLoadStrategy::None => return Ok(true),
+        };
+        self.inspect_with(
+            &Frame::top(),
+            &format!("{states}.includes(document.readyState)"),
+            Vec::new(),
+        )
+        .await
+        .context("read the document's ready state")
+    }
+
+    /// Chromium and Safari over Classic report a failed navigation as done and
+    /// show their own error page instead, so a document on that page is the failure.
     async fn fail_on_error_page(&self) -> Result<()> {
         let code: Option<String> = self
             .inspect_with(
                 &Frame::top(),
                 "document.URL.startsWith('chrome-error://') \
                  ? ((document.querySelector('.error-code') || {}).textContent || 'no error code') \
+                 : document.URL === 'safari-resource:/ErrorPage.html' \
+                 ? ((document.querySelector('.error-container') || document.body).innerText.trim() || document.title) \
                  : null",
                 Vec::new(),
             )
@@ -629,14 +927,34 @@ impl Page {
         }
     }
 
-    /// Mark the current document so a readiness poll cannot read it after navigation starts.
-    async fn stamp_navigation(&self) {
+    /// Mark the current document so a readiness poll cannot read it after navigation
+    /// starts, and answer its URL.
+    async fn stamp_navigation(&self) -> Option<String> {
         let stamped = self
-            .evaluate::<bool>("(() => { window.__ondayNavPending = true; return true; })()")
+            .evaluate::<String>(
+                "(() => { window.__ondayNavPending = true; return location.href; })()",
+            )
             .await;
-        if let Err(error) = stamped {
-            tracing::debug!("no document to stamp before navigating: {error:#}");
+        match stamped {
+            Ok(url) => Some(url),
+            Err(error) => {
+                tracing::debug!("no document to stamp before navigating: {error:#}");
+                None
+            }
         }
+    }
+
+    async fn unstamp_navigation(&self) -> Result<()> {
+        self.evaluate::<bool>("(() => { delete window.__ondayNavPending; return true; })()")
+            .await
+            .map(drop)
+            .context("clear the stamp of a document navigated within")
+    }
+
+    async fn navigation_stamped(&self) -> Result<bool> {
+        self.evaluate::<bool>("window.__ondayNavPending === true")
+            .await
+            .context("check whether the navigation left the document")
     }
 
     async fn wait_for_ready(&self, script: &str, timeout: Duration) -> Result<()> {
@@ -809,8 +1127,8 @@ impl Page {
 
     /// Like [`Self::evaluate`], but in onday's own world: the script reads and
     /// changes the same document, under pristine globals the page cannot patch,
-    /// and the page cannot see what it defines. Over Classic, which has no
-    /// such world, it runs in the page's.
+    /// and the page cannot see what it defines. Without such a world
+    /// ([`Coverage::sandbox`](crate::Coverage::sandbox)) it runs in the page's.
     pub async fn inspect<T: DeserializeOwned>(&self, expression: &str) -> Result<T> {
         self.inspect_with(&Frame::top(), expression, Vec::new())
             .await
@@ -1017,9 +1335,9 @@ impl Page {
                 .iter()
                 .map(JsArg::to_local)
                 .collect::<Result<Vec<_>>>()?;
-            let sandbox = match world {
-                World::Page => None,
-                World::Runtime => Some(runtime_sandbox(self.sandbox_renewals(&context))),
+            let sandbox = match (world, self.context.session.coverage.sandbox) {
+                (World::Runtime, true) => Some(runtime_sandbox(self.sandbox_renewals(&context))),
+                (World::Page, _) | (World::Runtime, false) => None,
             };
             self.bidi_handle()?
                 .send(CallFunction {
@@ -1036,7 +1354,11 @@ impl Page {
         };
         // A fresh sandbox holds no runtime, which the runtime calls then install.
         let result = match call().await {
-            Err(error) if world == World::Runtime && lost_sandbox(&error) => {
+            Err(error)
+                if world == World::Runtime
+                    && self.context.session.coverage.sandbox
+                    && lost_sandbox(&error) =>
+            {
                 tracing::debug!("the driver lost onday's sandbox in {context}; using a new one");
                 self.renew_sandbox(&context);
                 call().await?
@@ -1340,15 +1662,18 @@ impl Page {
         self.inner.frames.by_prefix(prefix)
     }
 
-    /// Classic has no preload scripts: every call first runs the init scripts and, in a
-    /// top document that has the runtime, installs the capture hooks. Frames skip the
-    /// capture because they share the top document's sessionStorage buffers.
+    /// Classic has no preload scripts: every call first runs the init scripts and, in the
+    /// top document, installs the capture hooks before the caller's script runs. Frames
+    /// skip the capture because they share the top document's sessionStorage buffers.
     fn classic_prelude(&self, frame: &Frame) -> String {
         let init = js::init_prelude(&self.context.init_scripts());
         if frame.target == FrameTarget::Top {
-            // Outside the once-per-document init block: a call that runs before the
-            // runtime is installed must not use up the document's only chance.
-            format!("{init}\nif (window.__onday) window.__onday.installCapture();")
+            // A top document without the runtime answers that it is missing, so even a
+            // call that needs none of it gets the runtime and the capture first.
+            format!(
+                "{check}\n{init}\nwindow.__onday.installCapture({{ console: true }});",
+                check = js::runtime_check(),
+            )
         } else {
             init
         }
@@ -1399,17 +1724,44 @@ impl Page {
         }
     }
 
-    /// Pointer input to `frame`, in its viewport's coordinates. Input goes to the
-    /// frame itself because engines do not all route top-level input into
-    /// out-of-process frames.
+    /// Bring the page's tab forward before input the window hit-tests, which
+    /// reaches only the tab the window shows. A tab onday knows is in front
+    /// stays as it is, so the window is not raised over a person's work.
+    async fn front_for_window_input(&self) -> Result<()> {
+        if !self.context.browser.engine.hit_tests_input_at_the_window() {
+            return Ok(());
+        }
+        let (PageTarget::Bidi(context), Some(hub)) =
+            (&self.inner.target, &self.context.session.hub)
+        else {
+            return Ok(());
+        };
+        if hub.in_front(context) {
+            return Ok(());
+        }
+        self.bring_to_front()
+            .await
+            .context("bring the tab forward for input")
+    }
+
+    /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level
+    /// context, which every engine hit-tests into any frame (Firefox through its
+    /// window-level mouse events); Classic sends it to the anchor's frame.
     pub(crate) async fn pointer(
         &self,
-        frame: &Frame,
-        anchor: Option<Anchor<'_>>,
+        origin: PointerOrigin<'_>,
         actions: Vec<PointerAction>,
     ) -> Result<()> {
         match &self.inner.target {
             PageTarget::Bidi(_) => {
+                let actions = match origin {
+                    PointerOrigin::Viewport => actions,
+                    PointerOrigin::Element(anchor) => actions
+                        .into_iter()
+                        .map(|action| to_top_level(action, anchor))
+                        .collect::<Result<_>>()?,
+                };
+                self.front_for_window_input().await?;
                 let source = SourceActions::Pointer {
                     id: "onday-mouse".to_string(),
                     parameters: PointerParameters {
@@ -1417,15 +1769,18 @@ impl Page {
                     },
                     actions,
                 };
-                self.perform(&self.frame_context(frame).await?, source, "pointer")
+                self.perform(&self.frame_context(&Frame::top()).await?, source, "pointer")
                     .await
             }
             PageTarget::Classic(_) => {
-                let origin = match anchor {
-                    Some(anchor) => Some(self.classic_origin(frame, anchor).await?),
-                    None => None,
+                let frame = origin.frame();
+                let element = match origin {
+                    PointerOrigin::Viewport => None,
+                    PointerOrigin::Element(anchor) => {
+                        Some(self.classic_origin(&frame, anchor).await?)
+                    }
                 };
-                self.in_classic_frame(frame, || self.classic_pointer(origin, actions))
+                self.in_classic_frame(&frame, || self.classic_pointer(element, actions))
                     .await
             }
         }
@@ -1443,8 +1798,8 @@ impl Page {
     ) -> Result<(WebElement, i64, i64)> {
         let args = [
             JsArg::El(anchor.element.clone()),
-            JsArg::Int(anchor.horizontal),
-            JsArg::Int(anchor.vertical),
+            JsArg::Int(anchor.local.0),
+            JsArg::Int(anchor.local.1),
         ]
         .iter()
         .map(JsArg::to_classic)
@@ -1533,11 +1888,11 @@ impl Page {
         modifiers: &[String],
     ) -> Result<()> {
         let ClickPoint {
-            frame,
-            anchor,
+            origin,
             horizontal,
             vertical,
         } = point;
+        let frame = &origin.frame();
         if let PageTarget::Classic(_) = &self.inner.target
             && button != MouseButton::Left
         {
@@ -1547,7 +1902,7 @@ impl Page {
                     vertical,
                     origin: "viewport",
                 }];
-                self.pointer(frame, anchor, actions).await?;
+                self.pointer(origin, actions).await?;
                 return self
                     .in_classic_frame(frame, || async {
                         self.driver()
@@ -1582,7 +1937,7 @@ impl Page {
                 button: button.code(),
             });
         }
-        let clicked = self.pointer(frame, anchor, actions).await;
+        let clicked = self.pointer(origin, actions).await;
         self.keys(
             frame,
             modifiers
@@ -1634,6 +1989,7 @@ impl Page {
     ) -> Result<()> {
         match &self.inner.target {
             PageTarget::Bidi(context) => {
+                self.front_for_window_input().await?;
                 let source = SourceActions::Wheel {
                     id: "onday-wheel".to_string(),
                     actions: vec![WheelAction::Scroll {
@@ -1710,6 +2066,13 @@ impl Page {
 
     /// PNG bytes of the viewport or, with `full_page`, the whole document.
     pub async fn screenshot(&self, options: ScreenshotOptions) -> Result<Vec<u8>> {
+        if options.full_page && !self.context.session.coverage.full_page_screenshots {
+            bail!(
+                "{} over {} cannot capture the whole document, only the viewport",
+                self.context.browser.engine,
+                self.protocol()
+            );
+        }
         match &self.inner.target {
             PageTarget::Bidi(context) => {
                 let shot = self
@@ -1739,6 +2102,42 @@ impl Page {
         }
     }
 
+    /// The element's border box in its frame's viewport: x, y, width and height.
+    async fn element_box(&self, element: &ElementRef) -> Result<[f64; 4]> {
+        self.call_on(
+            element,
+            "(lib, el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }",
+            Vec::new(),
+        )
+        .await
+        .context("measure the element")
+    }
+
+    /// The element's box cut from a screenshot of the viewport, for a driver
+    /// whose own screenshot of the element fails.
+    async fn element_shot_from_viewport(&self, element: &ElementRef) -> Result<Vec<u8>> {
+        let [horizontal, vertical, width, height] = self.element_box(element).await?;
+        let (dx, dy) = self.frame_origin(&element.frame).await?;
+        let edges: PixelEdges = self
+            .inspect_with(
+                &Frame::top(),
+                "(x, y, width, height) => ({ \
+                 left: Math.floor(x * devicePixelRatio), top: Math.floor(y * devicePixelRatio), \
+                 right: Math.ceil((x + width) * devicePixelRatio), \
+                 bottom: Math.ceil((y + height) * devicePixelRatio) })",
+                vec![
+                    JsArg::Num(horizontal + dx),
+                    JsArg::Num(vertical + dy),
+                    JsArg::Num(width),
+                    JsArg::Num(height),
+                ],
+            )
+            .await
+            .context("measure the element in device pixels")?;
+        let viewport = self.screenshot(ScreenshotOptions::default()).await?;
+        crop(&viewport, edges).context("cut the element from the viewport")
+    }
+
     pub(crate) async fn element_screenshot(&self, element: &ElementRef) -> Result<Vec<u8>> {
         match &element.handle {
             Handle::Bidi(_) => {
@@ -1746,14 +2145,7 @@ impl Page {
                 // the page's scroll, captured as a box of the document. An element
                 // clip lets Chromium place an element inside a fixed container that
                 // scrolls on its own somewhere else entirely.
-                let [horizontal, vertical, width, height]: [f64; 4] = self
-                    .call_on(
-                        element,
-                        "(lib, el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }",
-                        Vec::new(),
-                    )
-                    .await
-                    .context("measure the element")?;
+                let [horizontal, vertical, width, height] = self.element_box(element).await?;
                 let (dx, dy) = self.frame_origin(&element.frame).await?;
                 let [scroll_x, scroll_y]: [f64; 2] = self
                     .inspect_with(
@@ -1779,6 +2171,12 @@ impl Page {
                     .context("capture the element")?;
                 decode_png(&shot.data)
             }
+            Handle::Classic(_)
+                if element.frame.host.is_some()
+                    && !self.context.browser.engine.shoots_framed_elements() =>
+            {
+                self.element_shot_from_viewport(element).await
+            }
             Handle::Classic(target) => {
                 self.in_classic_frame(&element.frame, || async {
                     target
@@ -1803,6 +2201,9 @@ impl Page {
                         device_pixel_ratio: None,
                     })
                     .await?;
+                if self.context.browser.engine.hit_tests_input_at_the_window() {
+                    self.fit_window_to_layout().await?;
+                }
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
@@ -1814,6 +2215,53 @@ impl Page {
             }
         }
         Ok(())
+    }
+
+    /// Grow the window until it shows the whole layout viewport. A Firefox
+    /// window can lay its page out taller than the part of it on screen, and
+    /// input synthesized at the window past what it shows reaches nothing,
+    /// dropped without an error.
+    async fn fit_window_to_layout(&self) -> Result<()> {
+        let before = self.window_fit().await?;
+        let (short_width, short_height) = before.shortfall();
+        if short_width == 0 && short_height == 0 {
+            return Ok(());
+        }
+        let width = before
+            .outer
+            .0
+            .checked_add(short_width)
+            .context("window width overflows")?;
+        let height = before
+            .outer
+            .1
+            .checked_add(short_height)
+            .context("window height overflows")?;
+        self.driver()
+            .set_window_rect(0, 0, width, height)
+            .await
+            .context("grow the window to show its whole viewport")?;
+        let after = self.window_fit().await?;
+        ensure!(
+            after.shortfall() == (0, 0),
+            "the window shows {:?} of its {:?} viewport after growing to {width}x{height}, likely \
+             held back by the screen; input past what it shows would reach nothing",
+            after.shown,
+            after.layout
+        );
+        Ok(())
+    }
+
+    async fn window_fit(&self) -> Result<WindowFit> {
+        self.inspect_with(
+            &Frame::top(),
+            "({ layout: [innerWidth, innerHeight], outer: [outerWidth, outerHeight], \
+              shown: [Math.floor(screenX + outerWidth - mozInnerScreenX), \
+                      Math.floor(screenY + outerHeight - mozInnerScreenY)] })",
+            Vec::new(),
+        )
+        .await
+        .context("measure what the window shows of its viewport")
     }
 
     /// The viewport's CSS size.
@@ -1834,6 +2282,9 @@ impl Page {
                         context: context.clone(),
                     })
                     .await?;
+                if let Some(hub) = &self.context.session.hub {
+                    hub.brought_forward(context);
+                }
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
@@ -1966,18 +2417,24 @@ impl Page {
         Ok(self.inner.events.network_after(after))
     }
 
-    /// Live console messages (BiDi); Classic pages deliver on each history read.
+    /// Live console messages. Where the driver sends no network events the page
+    /// captures them itself: a BiDi page is drained every 200ms while anyone
+    /// listens, and a Classic page delivers on each history read.
     pub fn on_console(&self) -> broadcast::Receiver<ConsoleMessage> {
-        self.inner.events.console_tx.subscribe()
+        let receiver = self.inner.events.console_tx.subscribe();
+        self.pump_capture();
+        receiver
     }
 
-    /// Live settled requests (BiDi); Classic pages deliver on each history read.
+    /// Live settled requests, delivered as [`Page::on_console`] delivers messages.
     pub fn on_network(&self) -> broadcast::Receiver<NetworkEntry> {
-        self.inner.events.network_tx.subscribe()
+        let receiver = self.inner.events.network_tx.subscribe();
+        self.pump_capture();
+        receiver
     }
 
-    async fn sync_capture(&self) -> Result<()> {
-        if let PageTarget::Bidi(_) = &self.inner.target {
+    pub(crate) async fn sync_capture(&self) -> Result<()> {
+        if self.context.session.coverage.live_network {
             return Ok(());
         }
         let drained: Drained = self
@@ -1985,9 +2442,15 @@ impl Page {
             .await
             .context("drain the page's console and network capture")?;
         for message in drained.console {
-            self.inner
-                .events
-                .push_console(message.level, message.text, message.time, Vec::new());
+            self.inner.events.push_console_message(ConsoleMessage {
+                seq: 0,
+                level: message.level,
+                text: message.text,
+                timestamp: message.time,
+                location: None,
+                stack: Vec::new(),
+                leaving: message.leaving,
+            });
         }
         for request in drained.network {
             self.inner.events.push_network(NetworkEntry {
@@ -2003,8 +2466,9 @@ impl Page {
                 settled_at: Some(request.time.saturating_add(request.duration_ms)),
                 duration_ms: Some(request.duration_ms),
                 request_headers: Vec::new(),
-                response_headers: Vec::new(),
+                response_headers: request.headers,
                 initiator_type: None,
+                leaving: request.leaving,
             });
         }
         Ok(())
@@ -2012,8 +2476,8 @@ impl Page {
 
     /// Wait until no fetch or XHR request has been in flight for `quiet`, as
     /// Playwright's `networkidle`. Past `deadline` it fails, naming the requests
-    /// still open. Over Classic only finished requests are seen, so it waits for
-    /// `quiet` alone.
+    /// still open. Without [`Coverage::live_network`](crate::Coverage::live_network) only finished requests are
+    /// seen, so it waits for `quiet` alone.
     pub async fn wait_for_network_idle(&self, quiet: Duration, deadline: Duration) -> Result<()> {
         let give_up = tokio::time::Instant::now()
             .checked_add(deadline)
@@ -2046,8 +2510,15 @@ impl Page {
 
     /// Intercept requests whose URL matches `glob` (BiDi only).
     pub async fn route(&self, glob: &str, handler: RouteHandler) -> Result<()> {
-        let PageTarget::Bidi(context) = &self.inner.target else {
-            bail!("request interception needs a BiDi session");
+        let (PageTarget::Bidi(context), true) = (
+            &self.inner.target,
+            self.context.session.coverage.interception,
+        ) else {
+            bail!(
+                "{} over {} cannot intercept requests",
+                self.context.browser.engine,
+                self.protocol()
+            );
         };
         if self.inner.events.routes.add(glob.to_string(), handler) {
             let intercept = self
@@ -2256,8 +2727,7 @@ impl Mouse<'_> {
         self.page
             .click_at(
                 ClickPoint {
-                    frame: &Frame::top(),
-                    anchor: None,
+                    origin: PointerOrigin::Viewport,
                     horizontal,
                     vertical,
                 },
@@ -2271,8 +2741,7 @@ impl Mouse<'_> {
     pub async fn move_to(&self, horizontal: i64, vertical: i64) -> Result<()> {
         self.page
             .pointer(
-                &Frame::top(),
-                None,
+                PointerOrigin::Viewport,
                 vec![PointerAction::Move {
                     horizontal,
                     vertical,
@@ -2300,7 +2769,7 @@ impl Mouse<'_> {
             bail!("a stroke needs a point to start at");
         }
         actions.push(PointerAction::Up { button: 0 });
-        self.page.pointer(&Frame::top(), None, actions).await
+        self.page.pointer(PointerOrigin::Viewport, actions).await
     }
 
     pub async fn wheel(&self, delta_x: i64, delta_y: i64) -> Result<()> {
@@ -2351,6 +2820,11 @@ fn single_char(value: &str) -> Result<char> {
     }
 }
 
+fn finite(value: f64) -> Result<serde_json::Number> {
+    serde_json::Number::from_f64(value)
+        .with_context(|| format!("script argument {value} is not a finite number"))
+}
+
 fn decode_png(data: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
@@ -2373,6 +2847,48 @@ pub(crate) fn abbreviate(script: &str) -> String {
 
 /// The load phase a BiDi navigation waits for; `None` returns at commit, which
 /// is also where a ready-script wait starts.
+/// How long a driver that reports an interrupting navigation after answering
+/// the navigate command it interrupted gets to report it.
+const INTERRUPTION_GRACE: Duration = Duration::from_secs(1);
+
+/// Whether a Classic command failed because the window was between two documents.
+fn window_between_documents(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<WebDriverError>()
+            .is_some_and(|error| matches!(error.as_inner(), WebDriverErrorInner::NoSuchWindow(_)))
+    })
+}
+
+/// Where a Classic navigation stands against the document it started on.
+enum ClassicDeparture {
+    /// The browser has left it.
+    Left,
+    /// Still current, as it is under the `none` page-load strategy until the
+    /// browser starts on the next document.
+    Pending,
+}
+
+/// Where a Classic navigation stands against what its page-load strategy promised.
+enum ClassicArrival {
+    Settled,
+    /// On the new document, which has not loaded as far as promised.
+    Loading,
+    /// Not yet off the document it started on.
+    Leaving,
+}
+
+/// Whether navigating from `from` to `to` only moves to a fragment of the same
+/// document, which keeps the document.
+fn moves_within(from: &str, to: &str) -> bool {
+    let document = |url: &str| {
+        url.split_once('#')
+            .map_or(url, |(document, _)| document)
+            .to_string()
+    };
+    to.contains('#') && document(from) == document(to)
+}
+
 fn load_phase(wait: WaitUntil, has_ready_script: bool) -> Option<LoadPhase> {
     match wait {
         WaitUntil::Commit => None,
@@ -2394,3 +2910,26 @@ impl std::fmt::Display for TargetReplaced {
 }
 
 impl std::error::Error for TargetReplaced {}
+
+#[cfg(test)]
+mod tests {
+    use super::moves_within;
+
+    #[test]
+    fn only_a_fragment_of_the_same_document_moves_within_it() {
+        assert!(moves_within(
+            "http://host/second",
+            "http://host/second#below"
+        ));
+        assert!(moves_within(
+            "http://host/second#top",
+            "http://host/second#below"
+        ));
+        assert!(!moves_within("http://host/second", "http://host/second"));
+        assert!(!moves_within("http://host/", "http://host/second#below"));
+        assert!(!moves_within(
+            "http://host/second#top",
+            "http://host/second"
+        ));
+    }
+}

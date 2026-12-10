@@ -25,12 +25,13 @@ pub enum EngineParam {
     Chromium,
     Firefox,
     Webkit,
+    Safari,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LaunchParams {
     #[schemars(
-        description = "Engine to switch to: chromium, firefox or webkit (default: the current one). Closes the running browser first"
+        description = "Engine to switch to: chromium, firefox, webkit (WebKit's own browser, a fresh one per session) or safari (the installed Safari, one session per machine) (default: the current one). Closes the running browser first"
     )]
     #[serde(default)]
     pub engine: Option<EngineParam>,
@@ -49,12 +50,7 @@ pub struct LaunchParams {
     #[serde(default)]
     pub executable_path: Option<String>,
     #[schemars(
-        description = "Force WebDriver Classic instead of BiDi (default: the current setting)"
-    )]
-    #[serde(default)]
-    pub classic: Option<bool>,
-    #[schemars(
-        description = "Session id (in the same output directory) whose profile for the engine replaces this session's: its extensions and their data, cookies, saved logins and site storage. That session must not be open in another onday_mcp"
+        description = "Session id (in the same output directory) whose profile for the engine replaces this session's: its extensions and their data, cookies, saved logins and site storage. Chromium and Firefox only. That session must not be open in another onday_mcp"
     )]
     #[serde(default)]
     pub profile_from: Option<String>,
@@ -307,7 +303,7 @@ pub struct TabsParams {
     #[serde(default)]
     pub url: Option<String>,
     #[schemars(
-        description = "With new: the container to open the tab in, a context with its own cookies and storage, made the first time it is named (default: the browser's own context)"
+        description = "With new: the container to open the tab in, a context with its own cookies and storage, made the first time it is named; Safari has none (default: the browser's own context)"
     )]
     #[serde(default)]
     pub container: Option<String>,

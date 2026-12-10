@@ -4,7 +4,7 @@ Browser automation for Rust over WebDriver BiDi, with a WebDriver Classic fallba
 plus an MCP server built on it.
 
 - **`onday`**: a library with a Playwright-style API. `Browser`, `BrowserContext`,
-  `Page`, `Locator` and `expect` drive stock Chrome, Firefox and Safari/WebKitGTK through
+  `Page`, `Locator` and `expect` drive Chrome, Firefox, WebKit and Safari through
   their own WebDriver servers.
 - **`onday_mcp`**: an MCP server for coding agents. You can switch the engine at runtime,
   and each server process is one isolated session, so any number of them can share a
@@ -13,16 +13,46 @@ plus an MCP server built on it.
 ## Protocols
 
 Every session asks for BiDi (`webSocketUrl: true`). If the driver doesn't offer it
-(Safari and WebKitGTK today), the session uses WebDriver Classic. The API is the same
-either way; `page.protocol()` tells you which one you got.
+(Safari, and a WebKitGTK built without it), the session uses WebDriver Classic. The API
+is the same either way; `page.protocol()` tells you which one you got.
 
-| | BiDi (Chrome, Firefox) | Classic fallback |
-|---|---|---|
-| Contexts | isolated user contexts in one browser | one WebDriver session each |
-| Console, network | live event streams | in-page capture, read on demand |
-| Init scripts | preload scripts at document start | replayed before each command |
-| Request interception | `page.route` | not available |
-| Screenshots | viewport, full page, element | viewport, element |
+WebKit's BiDi covers less than Chrome's and Firefox's, so `browser.coverage()` says what
+the session can do. A feature the session lacks is an error when asked for, never
+silently skipped.
+
+| | BiDi (Chrome, Firefox) | BiDi (WebKit) | Classic (Chrome, Safari) |
+|---|---|---|---|
+| Contexts | user contexts in one browser | one browser each | one browser each; Safari has one in all |
+| Console | live events | live events | in-page capture from onday's first call into a document, read on demand |
+| Network | live events | in-page capture from document start, read on demand | in-page capture from onday's first call into a document, read on demand |
+| Init scripts | preload scripts at document start | preload scripts at document start | replayed before each command |
+| Runtime | in its own sandbox | in the page's globals | in the page's globals |
+| Request interception | `page.route` | not available | not available |
+| Downloads directory | `ContextOptions::downloads_dir` | not available | not available |
+| Screenshots | viewport, full page, element | viewport, full page, element | viewport, element |
+| WebAuthn authenticators | yes | no | Chrome only |
+
+## Engines
+
+- `Engine::Chromium` and `Engine::Firefox` run a local Chrome or Firefox through a
+  chromedriver or geckodriver onday downloads to match it.
+- `Engine::Webkit` runs on macOS through `minidriver`, the WebDriver server in WebKit's
+  own tree. It starts a fresh MiniBrowser per session, with storage kept in memory, so any
+  number of them run side by side. Download a build from
+  <https://webkit.org/build-archives/> and unpack it in onday's drivers directory as
+  `webkit-<build>`, where onday finds the newest, or pass its `Release/minidriver` as
+  `DriverSource::Binary`; its BiDi needs macOS 26. Elsewhere it runs WebKitGTK's
+  `WebKitWebDriver` and `MiniBrowser`. Its preload scripts run in the page's globals, so in
+  a frame sandboxed without `allow-scripts` WebKit refuses them and logs "Blocked script
+  execution in ..." as the page's console error, in the words it uses for the page's own
+  scripts.
+- `Engine::Safari` drives the installed Safari through `/usr/bin/safaridriver`, over
+  Classic, after "Allow remote automation" is turned on in Safari's Develop settings.
+  Safari allows one automation session per machine, so a second browser or context is
+  refused. Closing the browser quits the Safari safaridriver launched for automation,
+  which ending the session alone leaves running and paired; a Safari of your own is left
+  open. It takes no headless mode, executable, arguments or profile. Its input can
+  go astray while another app takes the foreground.
 
 ## Library
 
@@ -87,7 +117,7 @@ the server leaves nothing behind in the working directory:
 
 - `session.json`
 - `lock`: an OS file lock, released when the process dies.
-- `profile-<engine>/`
+- `profile-<engine>/`, for Chromium and Firefox; WebKit and Safari keep none.
 - `logs/{console,network,driver,mcp}.log`
 - `screenshots/`, `downloads/`, `snapshots/`
 
@@ -120,5 +150,10 @@ Tools that target an element accept a snapshot `ref` or a `selector`.
 ```sh
 cargo test                       # unit tests
 ONDAY_CHROMIUM_EXECUTABLE=/path/to/chrome ONDAY_FIREFOX_EXECUTABLE=/path/to/firefox \
+ONDAY_WEBKIT_DRIVER=/path/to/Release/minidriver \
   cargo test -p onday --test browser -- --ignored   # real browsers, BiDi and Classic
 ```
+
+The `webkit_` tests need a WebKit build in the drivers directory, `ONDAY_WEBKIT_DRIVER` or WebKitGTK, and `safari_over_classic`
+needs Safari's remote automation turned on; skip them with `--skip webkit_ --skip safari_`.
+Run `safari_over_classic` on its own, as the other tests' windows take the foreground.

@@ -20,7 +20,7 @@ pub struct Config {
     #[arg(long, env = "ONDAY_OUTPUT_DIR", default_value = ".onday")]
     pub output_dir: PathBuf,
 
-    /// Engine used until `browser_launch` picks another: chromium, firefox or webkit.
+    /// Engine used until `browser_launch` picks another: chromium, firefox, webkit or safari.
     #[arg(long, env = "ONDAY_ENGINE", default_value = "chromium")]
     pub engine: Engine,
 
@@ -36,10 +36,6 @@ pub struct Config {
     #[arg(long, env = "ONDAY_ISOLATED", value_parser = FalseyValueParser::new())]
     pub isolated: bool,
 
-    /// Speak WebDriver Classic only, never BiDi.
-    #[arg(long, env = "ONDAY_CLASSIC", value_parser = FalseyValueParser::new())]
-    pub classic: bool,
-
     /// Pass --no-sandbox to Chromium (needed where unprivileged user namespaces are denied).
     #[arg(long, env = "ONDAY_NO_SANDBOX", value_parser = FalseyValueParser::new())]
     pub no_sandbox: bool,
@@ -54,6 +50,8 @@ pub struct Config {
     #[arg(long, env = "ONDAY_FIREFOX_EXECUTABLE")]
     pub firefox_executable: Option<PathBuf>,
 
+    /// WebKitGTK's MiniBrowser. On macOS minidriver launches the MiniBrowser of
+    /// its own build and takes none.
     #[arg(long, env = "ONDAY_WEBKIT_EXECUTABLE")]
     pub webkit_executable: Option<PathBuf>,
 
@@ -65,7 +63,9 @@ pub struct Config {
     #[arg(long, env = "ONDAY_FIREFOX_DRIVER")]
     pub firefox_driver: Option<PathBuf>,
 
-    /// safaridriver or WebKitWebDriver binary.
+    /// minidriver from a WebKit build archive (https://webkit.org/build-archives/)
+    /// on macOS, the newest unpacked in onday's drivers directory when unset;
+    /// WebKitWebDriver elsewhere, found on PATH when unset.
     #[arg(long, env = "ONDAY_WEBKIT_DRIVER")]
     pub webkit_driver: Option<PathBuf>,
 
@@ -80,6 +80,7 @@ impl Config {
             Engine::Chromium => self.chromium_executable.clone(),
             Engine::Firefox => self.firefox_executable.clone(),
             Engine::Webkit => self.webkit_executable.clone(),
+            Engine::Safari => None,
         }
     }
 
@@ -88,6 +89,7 @@ impl Config {
             Engine::Chromium => self.chromium_driver.clone(),
             Engine::Firefox => self.firefox_driver.clone(),
             Engine::Webkit => self.webkit_driver.clone(),
+            Engine::Safari => None,
         }
     }
 }
