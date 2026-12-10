@@ -20,3 +20,4 @@ In commit order.
 | 2026-12-10 07:43 | d385bb4 | [fix(locator): leave the page's clipped boxes alone when scrolling inside a frame](2026-12-10-0743-frame-clip.md) | 0101a06 (2026-11-19) |
 | 2026-12-10 08:17 | 03615a2 | [fix(capture): record the response headers of the requests a page captures itself](2026-12-10-0817-captured-headers.md) | e8050d3 (2026-09-12) |
 | 2026-12-10 08:24 | 2b2c1bd | [refactor(launch)!: drop the option that forced Chromium onto WebDriver Classic](2026-12-10-0824-no-forced-classic.md) | e8050d3 (2026-09-12) |
+| 2026-12-10 13:53 | 14e4294 | [fix(events): deliver a page's console and network to live receivers on WebKit](2026-12-10-1353-live-receivers.md) | 389d281 (2026-12-09) |
