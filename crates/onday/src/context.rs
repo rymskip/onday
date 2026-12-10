@@ -389,7 +389,10 @@ impl BrowserContext {
         }
     }
 
-    /// Add cookies. On Classic the current page must already be on the cookie's domain.
+    /// Add cookies. On Classic the current page must already be on the cookie's
+    /// domain. Over BiDi a browser without
+    /// [`Coverage::remote_host_cookies`](crate::Coverage) refuses a domain
+    /// without a leading dot, which it would keep for every subdomain too.
     pub async fn add_cookies(&self, cookies: Vec<Cookie>) -> Result<()> {
         for cookie in cookies {
             match &self.inner.session.bidi {
@@ -398,6 +401,14 @@ impl BrowserContext {
                         .domain
                         .clone()
                         .with_context(|| format!("cookie {} needs a domain", cookie.name))?;
+                    if !self.inner.session.coverage.remote_host_cookies && names_one_host(&domain) {
+                        bail!(
+                            "cookie {} cannot be kept to {domain} alone: this browser keeps a \
+                             cookie set for a domain on its subdomains too. Name .{domain} for \
+                             that, or use Page::add_host_cookies on a page at {domain}",
+                            cookie.name
+                        );
+                    }
                     bidi.send(SetCookie {
                         cookie: PartialCookie {
                             name: cookie.name.clone(),
@@ -476,9 +487,20 @@ impl BrowserContext {
     }
 }
 
+/// Whether a cookie domain names one host, as a domain without a leading dot
+/// does unless it is an address, which only ever matches itself.
+fn names_one_host(domain: &str) -> bool {
+    !domain.starts_with('.')
+        && domain
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ContextOptions;
+    use super::{ContextOptions, names_one_host};
 
     #[test]
     fn a_url_naming_its_scheme_ignores_the_base() {
@@ -498,5 +520,14 @@ mod tests {
             "http://app.localhost/login?next=a:b"
         );
         assert_eq!(ContextOptions::default().resolve("/login"), "/login");
+    }
+
+    #[test]
+    fn only_a_dotless_name_is_one_host() {
+        assert!(names_one_host("localhost"));
+        assert!(names_one_host("auth.localhost"));
+        assert!(!names_one_host(".localhost"));
+        assert!(!names_one_host("127.0.0.1"));
+        assert!(!names_one_host("[::1]"));
     }
 }

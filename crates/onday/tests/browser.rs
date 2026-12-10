@@ -2165,3 +2165,78 @@ async fn inspect_runs_under_pristine_globals(page: &Page, base: &str) -> Result<
     page.goto(base, WaitUntil::Load).await?;
     Ok(())
 }
+
+/// A host cookie stays on its host, as a server's cookie without a `Domain`
+/// attribute does: a subdomain does not get it. A browser that would keep a
+/// cookie set for a bare host on every subdomain refuses one.
+async fn host_cookies_stay_on_their_host(engine: Engine) -> Result<()> {
+    let base = serve().await?;
+    let port = base
+        .rsplit(':')
+        .next()
+        .context("the fixture server's address names no port")?
+        .to_string();
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let checked = async {
+        let context = browser.default_context(ContextOptions::default()).await?;
+        let page = context.page().await?;
+        page.goto(&format!("http://localhost:{port}/"), WaitUntil::Load)
+            .await?;
+        page.add_host_cookies(vec![Cookie::new("kept", "here").path("/")])
+            .await?;
+        if browser.protocol() == Protocol::Bidi && !browser.coverage().remote_host_cookies {
+            let refused = context
+                .add_cookies(vec![
+                    Cookie::new("spread", "everywhere")
+                        .domain("localhost")
+                        .path("/"),
+                ])
+                .await
+                .err()
+                .context("a cookie for a bare host was taken and kept for every subdomain")?;
+            ensure!(
+                format!("{refused:#}").contains("Page::add_host_cookies"),
+                "the refusal said {refused:#}"
+            );
+        }
+        let on_host: String = page.evaluate("document.cookie").await?;
+        page.goto(
+            &format!("http://sub.localhost:{port}/second"),
+            WaitUntil::Load,
+        )
+        .await?;
+        let on_subdomain: String = page.evaluate("document.cookie").await?;
+        ensure!(
+            on_host.contains("kept=here") && !on_subdomain.contains("kept"),
+            "localhost read {on_host:?} and sub.localhost read {on_subdomain:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    checked.and(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn chromium_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn firefox_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local browser; run with --ignored"]
+async fn webkit_keeps_host_cookies_over_bidi() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_keeps_host_cookies_over_classic() -> Result<()> {
+    host_cookies_stay_on_their_host(Engine::Safari).await
+}

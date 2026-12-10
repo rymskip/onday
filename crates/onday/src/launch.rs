@@ -48,6 +48,11 @@ pub struct Coverage {
     pub full_page_screenshots: bool,
     /// `Page::add_virtual_authenticator` can attach a WebAuthn authenticator.
     pub virtual_authenticators: bool,
+    /// `BrowserContext::add_cookies` keeps a cookie whose domain has no leading
+    /// dot to that one host, so a host no page is on can be given one. Without
+    /// it a domain covers its subdomains too, and only `Page::add_host_cookies`
+    /// keeps a cookie to one host.
+    pub remote_host_cookies: bool,
 }
 
 impl Coverage {
@@ -77,6 +82,7 @@ impl Coverage {
                 Engine::Chromium | Engine::Firefox => true,
                 Engine::Webkit | Engine::Safari => false,
             },
+            remote_host_cookies: full_bidi,
         }
     }
 }

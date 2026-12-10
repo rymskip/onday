@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 pub struct Cookie {
     pub name: String,
     pub value: String,
-    /// Required on add over BiDi; over Classic the current page's domain.
+    /// Required on add over BiDi; over Classic the current page's domain. A
+    /// domain without a leading dot is that host alone only where
+    /// [`Coverage::remote_host_cookies`](crate::Coverage) says so.
     pub domain: Option<String>,
     pub path: Option<String>,
     /// Seconds since the Unix epoch; a session cookie when unset.

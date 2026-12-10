@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
 use crate::context::{BrowserContext, ContextInner};
+use crate::cookie::Cookie;
 use crate::engine::Engine;
 use crate::events::{
     ConsoleMessage, Dialog, DialogPolicy, Header, LoadPhase, NavigationState, NetworkEntry,
@@ -529,6 +530,56 @@ impl Page {
         }
         drop(current);
         Ok(self.driver())
+    }
+
+    /// Set `cookies` for this page's current host alone, as a server's cookie
+    /// without a `Domain` attribute is: a subdomain does not get them. Each
+    /// cookie leaves its domain unset; the page's host is its domain.
+    pub async fn add_host_cookies(&self, cookies: Vec<Cookie>) -> Result<()> {
+        if let Some(named) = cookies.iter().find(|cookie| cookie.domain.is_some()) {
+            bail!(
+                "cookie {} names a domain, but a host cookie takes the page's host",
+                named.name
+            );
+        }
+        if self.context.session.coverage.remote_host_cookies {
+            let url = self.url().await?;
+            let host = url
+                .parse::<http::Uri>()
+                .with_context(|| format!("read the host of {url}"))?
+                .host()
+                .map(String::from)
+                .with_context(|| format!("{url} names no host to keep cookies to"))?;
+            return self
+                .context()
+                .add_cookies(
+                    cookies
+                        .into_iter()
+                        .map(|cookie| Cookie {
+                            domain: Some(host.clone()),
+                            ..cookie
+                        })
+                        .collect(),
+                )
+                .await;
+        }
+        // WebKit's driver keeps a Classic cookie to the page's host only when its
+        // domain is empty, and refuses one that leaves the field out.
+        let domain = match self.context.browser.engine {
+            Engine::Webkit | Engine::Safari => Some(String::new()),
+            Engine::Chromium | Engine::Firefox => None,
+        };
+        let driver = self.driver_on_tab().await?;
+        for cookie in cookies {
+            let name = cookie.name.clone();
+            let mut classic = thirtyfour::Cookie::from(cookie);
+            classic.domain = domain.clone();
+            driver
+                .add_cookie(classic)
+                .await
+                .with_context(|| format!("add cookie {name} for this page's host"))?;
+        }
+        Ok(())
     }
 
     /// Minimize the window this page's tab lives in.
