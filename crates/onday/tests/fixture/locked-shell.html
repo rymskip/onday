@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Locked shell</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; overflow: hidden; }
+    /* An editor's shell: it clips what overflows it and scrolls for nobody,
+       though its content is taller than it shows. */
+    #shell { height: 420px; overflow: hidden; border: 1px solid #999; }
+    #shell-tool { display: block; height: 40px; }
+    #shell-frame { display: block; width: 400px; height: 300px; border: 0; }
+    .shell-tail { height: 600px; }
+    #shell-status { position: fixed; top: 0; right: 0; }
+  </style>
+</head>
+<body>
+  <div id="shell">
+    <button id="shell-tool" type="button" onclick="document.getElementById('shell-status').textContent = 'tool'">Tool</button>
+    <iframe id="shell-frame" title="Shell canvas" src="/locked-shell-frame"></iframe>
+    <div class="shell-tail"></div>
+  </div>
+  <p id="shell-status">waiting</p>
+  <script>
+    window.__appReady = true;
+  </script>
+</body>
+</html>

@@ -784,40 +784,52 @@
         return overflow === 'hidden' || overflow === 'clip';
     }
 
-    // Run `scroll`, then put back every offset a person could not have changed:
-    // on each axis, every box around `el` that clips without scrolling, and the
-    // page itself when its overflow is locked, as an open modal locks it. A
-    // scroll such a box would need leaves the target out of reach, and the
-    // checks that follow report it rather than act on a screen no person sees.
-    function scrollAsAPerson(el, scroll) {
-        const root = document.documentElement;
-        const rootStyle = getComputedStyle(root);
-        const bodyStyle = document.body ? getComputedStyle(document.body) : rootStyle;
-        // The body's overflow is the page's when the root leaves its own visible.
-        const propagates = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
-        const pageStyle = propagates ? bodyStyle : rootStyle;
-        const page = {
-            x: locksScroll(pageStyle.overflowX),
-            y: locksScroll(pageStyle.overflowY),
-            left: window.scrollX,
-            top: window.scrollY,
-        };
+    // Every offset a person could not change around `el`: on each axis, every
+    // box that clips without scrolling, and the page itself when its overflow is
+    // locked, as an open modal locks it. The walk climbs through each
+    // same-origin frame, since a browser carries a frame's scroll out into the
+    // page around it.
+    function lockedOffsets(el) {
         const held = [];
-        for (let box = el.parentElement; box && box !== root; box = box.parentElement) {
-            if (propagates && box === document.body) break;
-            const style = getComputedStyle(box);
-            const x = locksScroll(style.overflowX), y = locksScroll(style.overflowY);
-            if (x || y) held.push({ box, x, y, left: box.scrollLeft, top: box.scrollTop });
+        for (let node = el; node; ) {
+            const doc = node.ownerDocument;
+            const view = doc.defaultView;
+            if (!view) break;
+            const root = doc.documentElement;
+            const rootStyle = view.getComputedStyle(root);
+            const bodyStyle = doc.body ? view.getComputedStyle(doc.body) : rootStyle;
+            // The body's overflow is the page's when the root leaves its own visible.
+            const propagates = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
+            const pageStyle = propagates ? bodyStyle : rootStyle;
+            const pageX = locksScroll(pageStyle.overflowX), pageY = locksScroll(pageStyle.overflowY);
+            if (pageX || pageY) held.push({ view, x: pageX, y: pageY, left: view.scrollX, top: view.scrollY });
+            for (let box = node.parentElement; box && box !== root; box = box.parentElement) {
+                if (propagates && box === doc.body) break;
+                const style = view.getComputedStyle(box);
+                const x = locksScroll(style.overflowX), y = locksScroll(style.overflowY);
+                if (x || y) held.push({ box, x, y, left: box.scrollLeft, top: box.scrollTop });
+            }
+            // Null across an origin boundary: that page's own pass guards it.
+            node = view.frameElement;
         }
+        return held;
+    }
+
+    // Run `scroll`, then put back every offset `lockedOffsets` holds. A scroll
+    // such a box would need leaves the target out of reach, and the checks that
+    // follow report it rather than act on a screen no person sees.
+    function scrollAsAPerson(el, scroll) {
+        const held = lockedOffsets(el);
         try {
             scroll();
         } finally {
             for (const lock of held) {
+                if (lock.view) {
+                    lock.view.scrollTo(lock.x ? lock.left : lock.view.scrollX, lock.y ? lock.top : lock.view.scrollY);
+                    continue;
+                }
                 if (lock.x) lock.box.scrollLeft = lock.left;
                 if (lock.y) lock.box.scrollTop = lock.top;
-            }
-            if (page.x || page.y) {
-                window.scrollTo(page.x ? page.left : window.scrollX, page.y ? page.top : window.scrollY);
             }
         }
     }

@@ -32,6 +32,8 @@ const DIALOG: &str = include_str!("fixture/dialog.html");
 const RESTART: &str = include_str!("fixture/restart.html");
 const REVEAL: &str = include_str!("fixture/reveal.html");
 const LOCKED: &str = include_str!("fixture/locked.html");
+const LOCKED_SHELL: &str = include_str!("fixture/locked-shell.html");
+const LOCKED_SHELL_FRAME: &str = include_str!("fixture/locked-shell-frame.html");
 const RESTART_FRAME: &str = include_str!("fixture/restart-frame.html");
 const CARDS: &str = include_str!("fixture/cards.html");
 const CARD_FRAME: &str = include_str!("fixture/card-frame.html");
@@ -99,6 +101,12 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 "/restart" => ("200 OK", "text/html; charset=utf-8", RESTART.to_string()),
                 "/reveal" => ("200 OK", "text/html; charset=utf-8", REVEAL.to_string()),
                 "/locked" => ("200 OK", "text/html; charset=utf-8", LOCKED.to_string()),
+                "/locked-shell" => ("200 OK", "text/html; charset=utf-8", LOCKED_SHELL.to_string()),
+                "/locked-shell-frame" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    LOCKED_SHELL_FRAME.to_string(),
+                ),
                 "/bottom" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -795,6 +803,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     click_into_a_frame_that_restarts_its_document(&page, base).await?;
     click_an_item_of_a_menu_scrolling_closes(&page, base).await?;
     clicks_never_shift_what_a_person_cannot_scroll(&page, base).await?;
+    frame_clicks_leave_the_page_clip_alone(&page, base).await?;
     clicks_reach_the_viewport_bottom(browser, base).await?;
     type_into_an_input_low_in_a_fixed_dialog(&page, base).await?;
     if coverage.sandbox {
@@ -1882,6 +1891,39 @@ async fn click_an_item_of_a_menu_scrolling_closes(page: &Page, base: &str) -> Re
         .context("click an item of a menu any scroll closes")?;
     expect(&page.locator("#reveal-status"))
         .to_have_text("clicked 1")
+        .await?;
+    page.goto(base, WaitUntil::Load).await?;
+    Ok(())
+}
+
+/// A click inside a frame leaves the page's clipped boxes where a person left
+/// them. A browser carries a frame's scroll out into the page around it, so a
+/// shell that scrolls for nobody would otherwise keep its toolbar shifted out
+/// of sight, out of every later action's reach.
+async fn frame_clicks_leave_the_page_clip_alone(page: &Page, base: &str) -> Result<()> {
+    page.goto(&format!("{base}/locked-shell"), WaitUntil::Ready)
+        .await?;
+    let frame = page.locator("#shell-frame");
+    frame.locator("#shell-node").click().await?;
+    expect(&frame.locator("#shell-node"))
+        .to_have_text("pressed")
+        .await?;
+    let shifted: i64 = page
+        .evaluate("Math.round(document.getElementById('shell').scrollTop)")
+        .await?;
+    ensure!(
+        shifted == 0,
+        "a click inside the frame scrolled the clipped shell {shifted}px"
+    );
+    page.locator("#shell-tool")
+        .click_with(ClickOptions {
+            timeout: Some(Duration::from_secs(5)),
+            ..ClickOptions::default()
+        })
+        .await
+        .context("the shell's toolbar after a click inside its frame")?;
+    expect(&page.locator("#shell-status"))
+        .to_have_text("tool")
         .await?;
     page.goto(base, WaitUntil::Load).await?;
     Ok(())
