@@ -1016,6 +1016,11 @@ async fn typing(page: &Page) -> Result<()> {
     expect(&page.locator("#notes"))
         .to_have_value("only line")
         .await?;
+    // A page that takes focus back as the field opens gets a second click.
+    page.locator("#stolen").type_into("kept").await?;
+    expect(&page.locator("#stolen"))
+        .to_have_value("kept")
+        .await?;
     page.locator("#editor").type_into("typed").await?;
     expect(&page.locator("#editor"))
         .to_have_text("typed")

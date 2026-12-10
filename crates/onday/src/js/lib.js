@@ -1302,6 +1302,16 @@
         };
     }
 
+    // The typing state once the page has had a frame to answer a click: a field
+    // that hands focus on from its own focus handler does so in a task of its own.
+    // A frame and then a timer, which runs after any zero timer the click's
+    // focus handlers queued: a focus move in either comes before the read.
+    async function settledTypingState(el) {
+        await nextFrame();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return typingState(el);
+    }
+
     function fillDirect(el, value) {
         if (el.tagName !== 'INPUT' || !DIRECT_TYPES.has((el.type || '').toLowerCase())) return false;
         el.focus();
@@ -1474,6 +1484,7 @@
         clearForTyping,
         fillDirect,
         typingState,
+        settledTypingState,
         selectOptions,
         info,
         describe,

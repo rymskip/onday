@@ -898,26 +898,25 @@ impl Locator {
                 .await;
             let missed = self.lift_guard(&aim, pointer).await;
             clicked.with_context(|| format!("pointer click on {}", self.selector))?;
-            match missed {
-                None => {
-                    found = Some((aim, before));
-                    break;
-                }
-                Some(why) => last.record(why),
+            if let Some(why) = missed {
+                last.record(why);
+                continue;
             }
+            // A page focusing a field of its own as it opens can take focus
+            // back from the click; a person clicks again.
+            let focused = self.settled_typing_state(timeout).await?;
+            if focused.focused {
+                found = Some((aim, focused));
+                break;
+            }
+            last.record(format!(
+                "did not take focus: the click landed on {}, focus is on {}",
+                before.on_top, focused.active
+            ));
         }
-        let Some((aim, before)) = found else {
+        let Some((aim, focused)) = found else {
             bail!("type into {}: {last}", self.selector);
         };
-        let focused = self.typing_state(timeout).await?;
-        if !focused.focused {
-            bail!(
-                "{} did not take focus: the click landed on {}, focus is on {}",
-                self.selector,
-                before.on_top,
-                focused.active
-            );
-        }
         let keyboard = self.page.keyboard_in(aim.element.frame.clone());
         if !focused.text.is_empty() {
             // One selection delete, so a mask sees a single edit and an input handler fires once.
@@ -969,6 +968,18 @@ impl Locator {
             .call_on(&element, "(lib, el) => lib.typingState(el)", Vec::new())
             .await
             .with_context(|| format!("read the typing state of {}", self.selector))
+    }
+
+    async fn settled_typing_state(&self, timeout: Duration) -> Result<TypingState> {
+        let element = self.wait_one(timeout).await?;
+        self.page
+            .call_on(
+                &element,
+                "(lib, el) => lib.settledTypingState(el)",
+                Vec::new(),
+            )
+            .await
+            .with_context(|| format!("read the settled typing state of {}", self.selector))
     }
 
     /// Focus the element and type `text` without clearing it first.
