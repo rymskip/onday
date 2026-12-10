@@ -26,3 +26,4 @@ In commit order.
 | 2026-12-10 14:31 | 592aa9c | [fix(cookie): keep a cookie to one host on WebKit, where a set domain covers subdomains](2026-12-10-1431-host-cookies.md) | e8050d3 (2026-09-12) |
 | 2026-12-10 17:12 | 4ec93b4 | [fix(capture): install the capture before a Classic call's own script runs](2026-12-10-1712-classic-capture-first.md) | 1f060d1 (2026-09-17) |
 | 2026-12-10 17:24 | 8741bf7 | [fix(safari): quit the Safari safaridriver launched when the browser closes](2026-12-10-1724-safari-quits.md) | 389d281 (2026-12-09) |
+| 2026-12-10 17:35 | ff2ecc2 | [build(crates): name the GitHub repository in the crates' metadata](2026-12-10-1735-github-repository.md) | none |
