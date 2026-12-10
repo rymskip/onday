@@ -7,7 +7,7 @@ version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-repository = "https://gitlab.com/rymskip/onday"
+repository = "https://github.com/rymskip/onday"
 
 [workspace.dependencies]
 onday = { path = "crates/onday", version = "0.7.0" }
