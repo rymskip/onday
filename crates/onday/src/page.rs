@@ -9,13 +9,16 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use thirtyfour::bidi::modules::browser::{
+    ClientWindowState, GetClientWindows, SetClientWindowState,
+};
 use thirtyfour::bidi::modules::browsing_context::{
     Activate, Close, GetTree, HandleUserPrompt, Navigate, ReadinessState, Reload, SetViewport,
     TraverseHistory, Viewport,
 };
 use thirtyfour::bidi::modules::network::{AddIntercept, InterceptPhase, RemoveIntercept};
 use thirtyfour::bidi::modules::script::{GetRealms, Target};
-use thirtyfour::bidi::{BidiError, BrowsingContextId, Empty};
+use thirtyfour::bidi::{BidiError, BrowsingContextId, ClientWindowId, Empty};
 use thirtyfour::error::{WebDriverError, WebDriverErrorInner};
 use thirtyfour::{WebDriver, WebElement, WindowHandle};
 use tokio::sync::broadcast;
@@ -1724,9 +1727,10 @@ impl Page {
         }
     }
 
-    /// Bring the page's tab forward before input the window hit-tests, which
-    /// reaches only the tab the window shows. A tab onday knows is in front
-    /// stays as it is, so the window is not raised over a person's work.
+    /// Show the page before input the window hit-tests, which reaches only the
+    /// tab a visible window shows: a minimized window is restored and the tab
+    /// brought forward. A window that is not minimized is not raised over a
+    /// person's work.
     async fn front_for_window_input(&self) -> Result<()> {
         if !self.context.browser.engine.hit_tests_input_at_the_window() {
             return Ok(());
@@ -1736,12 +1740,50 @@ impl Page {
         else {
             return Ok(());
         };
+        self.restore_minimized_window(context)
+            .await
+            .context("restore the minimized window for input")?;
         if hub.in_front(context) {
             return Ok(());
         }
         self.bring_to_front()
             .await
             .context("bring the tab forward for input")
+    }
+
+    /// Workaround for a Firefox bug: an event synthesized at a minimized window
+    /// may never be confirmed, and the input action waiting on it hangs.
+    async fn restore_minimized_window(&self, context: &BrowsingContextId) -> Result<()> {
+        let bidi = self.bidi_handle()?;
+        let window = bidi
+            .send(GetTree {
+                max_depth: Some(0),
+                root: Some(context.clone()),
+            })
+            .await?
+            .contexts
+            .into_iter()
+            .find_map(|info| info.client_window)
+            .map(ClientWindowId::from)
+            .context("the driver named no window for the page")?;
+        let minimized = bidi
+            .send(GetClientWindows)
+            .await?
+            .client_windows
+            .iter()
+            .any(|info| info.client_window == window && info.state == ClientWindowState::Minimized);
+        if minimized {
+            bidi.send(SetClientWindowState {
+                client_window: window,
+                state: ClientWindowState::Normal,
+                width: None,
+                height: None,
+                x: None,
+                y: None,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level

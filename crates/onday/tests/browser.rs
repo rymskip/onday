@@ -1391,7 +1391,8 @@ async fn chromium_over_bidi() -> Result<()> {
 }
 
 /// A headed browser whose window is minimized stops rendering frames, so any wait
-/// paced by animation frames never ends. Clicks must still go through.
+/// paced by animation frames never ends. Clicks must still go through. Firefox
+/// restores the window first, working around its own bug with minimized windows.
 async fn click_in_a_hidden_window(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
@@ -1416,7 +1417,15 @@ async fn click_in_a_hidden_window(engine: Engine) -> Result<()> {
         page.get_by_test_id("increment").click().await?;
         expect(&page.get_by_test_id("count"))
             .to_have_text("1")
-            .await
+            .await?;
+        if engine == Engine::Firefox {
+            let visibility: String = page.evaluate("document.visibilityState").await?;
+            ensure!(
+                visibility == "visible",
+                "the clicked page still reports {visibility:?}"
+            );
+        }
+        Ok(())
     }
     .await;
     let closed = browser.close().await;
