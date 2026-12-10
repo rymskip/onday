@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use onday::prelude::*;
 use onday::{
     AppHooks, BrowserGone, Cookie, DialogPolicy, DriverSource, Fulfill, Health, PageLoadStrategy,
-    Protocol, ProtocolPreference, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
+    Protocol, RouteAction, SameSite, ScreenshotOptions, StrictModeViolation,
     VirtualAuthenticatorOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -224,7 +224,7 @@ impl AppHooks for FixtureHooks {
     }
 }
 
-fn launch_options(engine: Engine, protocol: ProtocolPreference) -> LaunchOptions {
+fn launch_options(engine: Engine) -> LaunchOptions {
     // MiniBrowser on macOS and Safari always open a window.
     let headless = match engine {
         Engine::Chromium | Engine::Firefox => true,
@@ -232,7 +232,6 @@ fn launch_options(engine: Engine, protocol: ProtocolPreference) -> LaunchOptions
         Engine::Safari => false,
     };
     let mut options = LaunchOptions::new(engine)
-        .protocol(protocol)
         .headless(headless)
         .no_sandbox()
         .window_size(1280, 900);
@@ -293,18 +292,14 @@ fn install_tracing() {
     }
 }
 
-async fn scenario(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+async fn scenario(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, preference)).await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
     // safaridriver opens no BiDi connection unless started with --bidi.
-    let expected = match (preference, engine) {
-        (ProtocolPreference::Classic, _) | (ProtocolPreference::Auto, Engine::Safari) => {
-            Protocol::Classic
-        }
-        (ProtocolPreference::Auto, Engine::Chromium | Engine::Firefox | Engine::Webkit) => {
-            Protocol::Bidi
-        }
+    let expected = match engine {
+        Engine::Safari => Protocol::Classic,
+        Engine::Chromium | Engine::Firefox | Engine::Webkit => Protocol::Bidi,
     };
     ensure!(
         browser.protocol() == expected,
@@ -1257,7 +1252,7 @@ async fn vanishing(vanish: Vanish) -> Result<()> {
     let base = serve().await?;
     let browser = step(
         "launching chromium",
-        Browser::launch(launch_options(Engine::Chromium, ProtocolPreference::Auto)),
+        Browser::launch(launch_options(Engine::Chromium)),
     )
     .await?;
     let page = step("opening a page", async {
@@ -1323,8 +1318,7 @@ async fn chromium_reports_a_vanished_browser() -> Result<()> {
 async fn chromium_types_into_frames_that_moved_process() -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser =
-        Browser::launch(launch_options(Engine::Chromium, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(Engine::Chromium)).await?;
     let typed = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1357,21 +1351,15 @@ async fn chromium_types_into_frames_that_moved_process() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_over_bidi() -> Result<()> {
-    scenario(Engine::Chromium, ProtocolPreference::Auto).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome; run with --ignored"]
-async fn chromium_over_classic() -> Result<()> {
-    scenario(Engine::Chromium, ProtocolPreference::Classic).await
+    scenario(Engine::Chromium).await
 }
 
 /// A headed browser whose window is minimized stops rendering frames, so any wait
 /// paced by animation frames never ends. Clicks must still go through.
-async fn click_in_a_hidden_window(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+async fn click_in_a_hidden_window(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, preference).headed()).await?;
+    let browser = Browser::launch(launch_options(engine).headed()).await?;
     let clicked = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1403,31 +1391,25 @@ async fn click_in_a_hidden_window(engine: Engine, preference: ProtocolPreference
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome and a display; run with --ignored"]
 async fn chromium_clicks_in_a_hidden_window_over_bidi() -> Result<()> {
-    click_in_a_hidden_window(Engine::Chromium, ProtocolPreference::Auto).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome and a display; run with --ignored"]
-async fn chromium_clicks_in_a_hidden_window_over_classic() -> Result<()> {
-    click_in_a_hidden_window(Engine::Chromium, ProtocolPreference::Classic).await
+    click_in_a_hidden_window(Engine::Chromium).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox and a display; run with --ignored"]
 async fn firefox_clicks_in_a_hidden_window_over_bidi() -> Result<()> {
-    click_in_a_hidden_window(Engine::Firefox, ProtocolPreference::Auto).await
+    click_in_a_hidden_window(Engine::Firefox).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox; run with --ignored"]
 async fn firefox_over_bidi() -> Result<()> {
-    scenario(Engine::Firefox, ProtocolPreference::Auto).await
+    scenario(Engine::Firefox).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_over_bidi() -> Result<()> {
-    scenario(Engine::Webkit, ProtocolPreference::Auto).await
+    scenario(Engine::Webkit).await
 }
 
 /// Each WebKit session launches a browser of its own, so two run side by side
@@ -1437,7 +1419,7 @@ async fn webkit_over_bidi() -> Result<()> {
 async fn webkit_runs_side_by_side() -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let options = launch_options(Engine::Webkit, ProtocolPreference::Auto);
+    let options = launch_options(Engine::Webkit);
     let (first, second) =
         tokio::try_join!(Browser::launch(options.clone()), Browser::launch(options))?;
     let checked = async {
@@ -1478,7 +1460,7 @@ async fn webkit_runs_side_by_side() -> Result<()> {
 #[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_refuses_a_downloads_directory() -> Result<()> {
     install_tracing();
-    let browser = Browser::launch(launch_options(Engine::Webkit, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(Engine::Webkit)).await?;
     let opened = browser
         .default_context(ContextOptions {
             downloads_dir: Some(std::env::temp_dir().join("onday-webkit-downloads")),
@@ -1499,22 +1481,17 @@ async fn webkit_refuses_a_downloads_directory() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_over_classic() -> Result<()> {
-    scenario(Engine::Safari, ProtocolPreference::Auto).await
+    scenario(Engine::Safari).await
 }
 
 /// Under the `none` page-load strategy a Classic Navigate To answers before the
 /// browser leaves the document it was on, so `goto` waits for it to leave
 /// rather than reading the old document as a navigation that went nowhere.
-async fn navigate_without_waiting_for_load(
-    engine: Engine,
-    preference: ProtocolPreference,
-) -> Result<()> {
+async fn navigate_without_waiting_for_load(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(
-        launch_options(engine, preference).page_load_strategy(PageLoadStrategy::None),
-    )
-    .await?;
+    let browser =
+        Browser::launch(launch_options(engine).page_load_strategy(PageLoadStrategy::None)).await?;
     let navigated = async {
         let page = browser
             .default_context(ContextOptions::default())
@@ -1538,15 +1515,9 @@ async fn navigate_without_waiting_for_load(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome; run with --ignored"]
-async fn chromium_navigates_without_waiting_for_load_over_classic() -> Result<()> {
-    navigate_without_waiting_for_load(Engine::Chromium, ProtocolPreference::Classic).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_navigates_without_waiting_for_load() -> Result<()> {
-    navigate_without_waiting_for_load(Engine::Safari, ProtocolPreference::Auto).await
+    navigate_without_waiting_for_load(Engine::Safari).await
 }
 
 /// What a page logs once a navigation away from it has begun is marked as the
@@ -1555,7 +1526,7 @@ async fn safari_navigates_without_waiting_for_load() -> Result<()> {
 async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
     let marked = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1655,10 +1626,10 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
 
 /// A press aimed deep inside a frame that sits away from the page's corner lands
 /// on its target, not on the backdrop beside the frame.
-async fn press_deep_in_a_frame(engine: Engine, preference: ProtocolPreference) -> Result<()> {
+async fn press_deep_in_a_frame(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, preference)).await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
     let pressed = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1716,26 +1687,20 @@ async fn press_deep_in_a_frame(engine: Engine, preference: ProtocolPreference) -
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox; run with --ignored"]
 async fn firefox_presses_deep_in_a_frame_over_bidi() -> Result<()> {
-    press_deep_in_a_frame(Engine::Firefox, ProtocolPreference::Auto).await
+    press_deep_in_a_frame(Engine::Firefox).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_presses_deep_in_a_frame_over_bidi() -> Result<()> {
-    press_deep_in_a_frame(Engine::Chromium, ProtocolPreference::Auto).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Chrome; run with --ignored"]
-async fn chromium_presses_deep_in_a_frame_over_classic() -> Result<()> {
-    press_deep_in_a_frame(Engine::Chromium, ProtocolPreference::Classic).await
+    press_deep_in_a_frame(Engine::Chromium).await
 }
 
 /// A ceremony on a tab with a virtual authenticator is answered by it.
 async fn passkey_ceremony(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(engine, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
     let enrolled = async {
         let page = browser
             .default_context(ContextOptions {
@@ -1778,7 +1743,7 @@ async fn firefox_answers_a_passkey_ceremony() -> Result<()> {
 async fn safari_refuses_a_virtual_authenticator() -> Result<()> {
     install_tracing();
     let base = serve().await?;
-    let browser = Browser::launch(launch_options(Engine::Safari, ProtocolPreference::Auto)).await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
     let refused = async {
         let page = browser
             .default_context(ContextOptions::default())

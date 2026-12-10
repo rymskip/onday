@@ -6,7 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 use thirtyfour::{Capabilities, CapabilitiesHelper, ChromiumLikeCapabilities, DesiredCapabilities};
 
-use crate::launch::{LaunchOptions, ProtocolPreference};
+use crate::launch::LaunchOptions;
 
 /// A browser engine. Each maps to the stock browser and its WebDriver server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -93,18 +93,6 @@ impl Engine {
 
     /// Capabilities for a new session of this engine.
     pub(crate) fn capabilities(self, options: &LaunchOptions) -> Result<Capabilities> {
-        match (self, options.protocol) {
-            (Engine::Firefox, ProtocolPreference::Classic) => {
-                bail!("Firefox is driven over WebDriver BiDi only; leave the protocol on Auto")
-            }
-            // Classic only loses what WebKit's BiDi has; a WebKitWebDriver built
-            // without BiDi falls back to Classic by itself.
-            (Engine::Webkit, ProtocolPreference::Classic) => bail!(
-                "webkit speaks BiDi where its driver offers it and falls back to Classic by itself; leave the protocol on Auto"
-            ),
-            (Engine::Chromium | Engine::Safari, ProtocolPreference::Classic)
-            | (_, ProtocolPreference::Auto) => {}
-        }
         let mut caps = match self {
             Engine::Chromium => chromium_capabilities(options)?,
             Engine::Firefox => firefox_capabilities(options)?,
@@ -120,9 +108,8 @@ impl Engine {
             caps.accept_insecure_certs(true)
                 .context("accept insecure certs")?;
         }
-        if options.protocol == ProtocolPreference::Auto {
-            caps.enable_bidi().context("request webSocketUrl")?;
-        }
+        // A driver without BiDi ignores the request and speaks Classic.
+        caps.enable_bidi().context("request webSocketUrl")?;
         Ok(caps)
     }
 }
@@ -353,27 +340,7 @@ fn safari_capabilities(options: &LaunchOptions) -> Result<Capabilities> {
 #[cfg(test)]
 mod tests {
     use super::Engine;
-    use crate::launch::{LaunchOptions, ProtocolPreference};
-
-    #[test]
-    fn firefox_and_webkit_refuse_classic() {
-        let classic = LaunchOptions::new(Engine::Firefox).protocol(ProtocolPreference::Classic);
-        let refused = Engine::Firefox.capabilities(&classic);
-        assert!(
-            refused.is_err_and(|error| error.to_string().contains("BiDi only")),
-            "Firefox took a Classic session"
-        );
-        let webkit = LaunchOptions::new(Engine::Webkit)
-            .headed()
-            .protocol(ProtocolPreference::Classic);
-        assert!(refusal(Engine::Webkit, &webkit).contains("leave the protocol on Auto"));
-        assert!(
-            Engine::Firefox
-                .capabilities(&LaunchOptions::new(Engine::Firefox))
-                .is_ok()
-        );
-        assert!(Engine::Chromium.capabilities(&classic).is_ok());
-    }
+    use crate::launch::LaunchOptions;
 
     fn refusal(engine: Engine, options: &LaunchOptions) -> String {
         match engine.capabilities(options) {

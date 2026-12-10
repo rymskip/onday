@@ -36,10 +36,6 @@ pub struct Config {
     #[arg(long, env = "ONDAY_ISOLATED", value_parser = FalseyValueParser::new())]
     pub isolated: bool,
 
-    /// Speak WebDriver Classic only, never BiDi. Firefox and WebKit refuse it.
-    #[arg(long, env = "ONDAY_CLASSIC", value_parser = FalseyValueParser::new())]
-    pub classic: bool,
-
     /// Pass --no-sandbox to Chromium (needed where unprivileged user namespaces are denied).
     #[arg(long, env = "ONDAY_NO_SANDBOX", value_parser = FalseyValueParser::new())]
     pub no_sandbox: bool,

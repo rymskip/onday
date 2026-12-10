@@ -11,7 +11,7 @@ use base64::Engine as _;
 use onday::{
     Browser, ClickOptions, ContextOptions, DialogPolicy, DriverSource, ElementState, Engine,
     Fulfill, Health, InterceptedRequest, LaunchOptions, Locator, MouseButton, Page, Protocol,
-    ProtocolPreference, RouteAction, ScreenshotOptions, WaitUntil,
+    RouteAction, ScreenshotOptions, WaitUntil,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -61,19 +61,17 @@ struct LaunchSettings {
     viewport: (u32, u32),
     /// Overrides the configured binary for `engine`.
     executable: Option<PathBuf>,
-    classic: bool,
 }
 
 impl std::fmt::Display for LaunchSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} ({}, {}x{}{})",
+            "{} ({}, {}x{})",
             self.engine,
             if self.headless { "headless" } else { "headed" },
             self.viewport.0,
             self.viewport.1,
-            if self.classic { ", Classic" } else { "" }
         )
     }
 }
@@ -146,7 +144,6 @@ impl OndayServer {
             headless: config.headless,
             viewport: config.viewport,
             executable: None,
-            classic: config.classic,
         };
         OndayServer {
             config: Arc::new(config),
@@ -175,12 +172,7 @@ impl OndayServer {
         let mut options = LaunchOptions::new(engine)
             .headless(settings.headless)
             .window_size(settings.viewport.0, settings.viewport.1)
-            .driver_log(dir.driver_log())
-            .protocol(if settings.classic {
-                ProtocolPreference::Classic
-            } else {
-                ProtocolPreference::Auto
-            });
+            .driver_log(dir.driver_log());
         if self.config.no_sandbox {
             options = options.no_sandbox();
         }
@@ -418,7 +410,6 @@ impl OndayServer {
                     None if engine == current.engine => current.executable,
                     None => None,
                 },
-                classic: params.classic.unwrap_or(current.classic),
             };
             if profile_source.is_some() && !engine.takes_profile() {
                 bail!("{engine} keeps no profile to start from another session's");

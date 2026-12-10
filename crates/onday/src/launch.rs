@@ -4,16 +4,6 @@ use std::path::PathBuf;
 
 use crate::engine::Engine;
 
-/// Which protocol a session should speak.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProtocolPreference {
-    /// WebDriver BiDi when the driver offers it, WebDriver Classic otherwise.
-    #[default]
-    Auto,
-    /// WebDriver Classic only.
-    Classic,
-}
-
 /// The protocol a session ended up speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -166,7 +156,6 @@ pub struct LaunchOptions {
     pub page_load_strategy: PageLoadStrategy,
     pub prompt_behavior: PromptBehavior,
     pub driver: DriverSource,
-    pub protocol: ProtocolPreference,
     /// File that receives the driver's stdout and stderr.
     pub driver_log: Option<PathBuf>,
 }
@@ -185,7 +174,6 @@ impl Default for LaunchOptions {
             page_load_strategy: PageLoadStrategy::Normal,
             prompt_behavior: PromptBehavior::Ignore,
             driver: DriverSource::Managed,
-            protocol: ProtocolPreference::Auto,
             driver_log: None,
         }
     }
@@ -251,11 +239,6 @@ impl LaunchOptions {
 
     pub fn driver(mut self, source: DriverSource) -> Self {
         self.driver = source;
-        self
-    }
-
-    pub fn protocol(mut self, preference: ProtocolPreference) -> Self {
-        self.protocol = preference;
         self
     }
 

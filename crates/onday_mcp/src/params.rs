@@ -50,11 +50,6 @@ pub struct LaunchParams {
     #[serde(default)]
     pub executable_path: Option<String>,
     #[schemars(
-        description = "Force WebDriver Classic instead of BiDi, for Chromium; Firefox and WebKit refuse it and Safari always speaks Classic (default: the current setting)"
-    )]
-    #[serde(default)]
-    pub classic: Option<bool>,
-    #[schemars(
         description = "Session id (in the same output directory) whose profile for the engine replaces this session's: its extensions and their data, cookies, saved logins and site storage. Chromium and Firefox only. That session must not be open in another onday_mcp"
     )]
     #[serde(default)]

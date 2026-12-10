@@ -17,7 +17,7 @@ use crate::channel::{BidiChannel, Health, Liveness};
 use crate::context::{BrowserContext, ContextOptions};
 use crate::engine::Engine;
 use crate::events::EventHub;
-use crate::launch::{Coverage, DriverSource, LaunchOptions, Protocol, ProtocolPreference};
+use crate::launch::{Coverage, DriverSource, LaunchOptions, Protocol};
 use crate::page::DEFAULT_TIMEOUT;
 use crate::poll::{Backoff, poll_until};
 
@@ -34,12 +34,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    async fn open(
-        endpoint: Endpoint,
-        engine: Engine,
-        caps: &Capabilities,
-        preference: ProtocolPreference,
-    ) -> Result<Session> {
+    async fn open(endpoint: Endpoint, engine: Engine, caps: &Capabilities) -> Result<Session> {
         let driver = match &endpoint {
             Endpoint::Managed(manager) => manager
                 .launch(caps.clone())
@@ -58,7 +53,7 @@ impl Session {
             .capabilities()
             .get("webSocketUrl")
             .is_some_and(|url| url.is_string());
-        let bidi = if preference == ProtocolPreference::Auto && offered {
+        let bidi = if offered {
             match driver.bidi().await {
                 Ok(bidi) => Some(BidiChannel::new(bidi, liveness.clone())),
                 Err(error) => {
@@ -200,7 +195,7 @@ impl BrowserInner {
     /// Another session with its own driver: some drivers (geckodriver) hold one session each.
     pub(crate) async fn open_session(&self) -> Result<Session> {
         let endpoint = endpoint_for(&self.options).await?;
-        Session::open(endpoint, self.engine, &self.caps, self.options.protocol).await
+        Session::open(endpoint, self.engine, &self.caps).await
     }
 }
 
@@ -225,7 +220,7 @@ impl Browser {
         let engine = options.engine;
         let caps = engine.capabilities(&options)?;
         let endpoint = endpoint_for(&options).await?;
-        let primary = Session::open(endpoint, engine, &caps, options.protocol)
+        let primary = Session::open(endpoint, engine, &caps)
             .await
             .with_context(|| format!("launch {engine}"))?;
         if let (Some((width, height)), true) = (options.window_size, engine != Engine::Chromium) {

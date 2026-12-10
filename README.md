@@ -14,8 +14,7 @@ plus an MCP server built on it.
 
 Every session asks for BiDi (`webSocketUrl: true`). If the driver doesn't offer it
 (Safari, and a WebKitGTK built without it), the session uses WebDriver Classic. The API
-is the same either way; `page.protocol()` tells you which one you got. Chromium can be
-forced onto Classic with `ProtocolPreference::Classic`; Firefox and WebKit refuse it.
+is the same either way; `page.protocol()` tells you which one you got.
 
 WebKit's BiDi covers less than Chrome's and Firefox's, so `browser.coverage()` says what
 the session can do. A feature the session lacks is an error when asked for, never

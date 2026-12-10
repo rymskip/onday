@@ -53,7 +53,6 @@ pub use hooks::{AppHooks, DefaultHooks};
 pub use install::{cached_drivers, cached_minidriver, drivers_dir, install_driver};
 pub use launch::{
     Coverage, DriverSource, LaunchOptions, PageLoadStrategy, PromptBehavior, Protocol,
-    ProtocolPreference,
 };
 pub use locator::{
     BoundingBox, ClickOptions, ElementInfo, ElementState, Locator, StrictModeViolation,
