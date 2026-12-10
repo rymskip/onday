@@ -23,3 +23,4 @@ In commit order.
 | 2026-12-10 13:53 | 14e4294 | [fix(events): deliver a page's console and network to live receivers on WebKit](2026-12-10-1353-live-receivers.md) | 389d281 (2026-12-09) |
 | 2026-12-10 14:02 | c0e4d3e | [fix(input): bring a Firefox tab forward before pointer input it would miss](2026-12-10-1402-tab-in-front.md) | 9650854 (2026-12-09) |
 | 2026-12-10 14:08 | c83b2fd | [fix(locator): stop the scroll guard at a cross-origin parent before WebKit logs it](2026-12-10-1408-cross-origin-walk.md) | d385bb4 (2026-12-10) |
+| 2026-12-10 14:31 | 592aa9c | [fix(cookie): keep a cookie to one host on WebKit, where a set domain covers subdomains](2026-12-10-1431-host-cookies.md) | e8050d3 (2026-09-12) |
