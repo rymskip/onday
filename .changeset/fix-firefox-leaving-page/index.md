@@ -12,3 +12,4 @@ In commit order.
 | 2026-12-09 16:16 | 389d281 | [feat(engine)!: drive WebKit through minidriver over its BiDi, with Safari opt-in](2026-12-09-1616-webkit-minidriver.md) | none |
 | 2026-12-09 17:54 | 5648e8f | [fix(page): wait out a Classic navigation's departure under the none page-load strategy](2026-12-09-1754-classic-none-departure.md) | 389d281 (2026-12-09) |
 | 2026-12-09 18:51 | 6383bca | [fix(webauthn): refuse a virtual authenticator on Safari, which answers no ceremony with one](2026-12-09-1851-safari-refuses-authenticators.md) | 389d281 (2026-12-09) |
+| 2026-12-09 19:07 | fd51281 | [fix(capture): mark the requests and messages a leaving document captured](2026-12-09-1907-captured-leaving-requests.md) | d6d54b8 (2026-12-09) |
