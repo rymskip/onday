@@ -21,3 +21,4 @@ In commit order.
 | 2026-12-10 08:17 | 03615a2 | [fix(capture): record the response headers of the requests a page captures itself](2026-12-10-0817-captured-headers.md) | e8050d3 (2026-09-12) |
 | 2026-12-10 08:24 | 2b2c1bd | [refactor(launch)!: drop the option that forced Chromium onto WebDriver Classic](2026-12-10-0824-no-forced-classic.md) | e8050d3 (2026-09-12) |
 | 2026-12-10 13:53 | 14e4294 | [fix(events): deliver a page's console and network to live receivers on WebKit](2026-12-10-1353-live-receivers.md) | 389d281 (2026-12-09) |
+| 2026-12-10 14:02 | c0e4d3e | [fix(input): bring a Firefox tab forward before pointer input it would miss](2026-12-10-1402-tab-in-front.md) | 9650854 (2026-12-09) |
