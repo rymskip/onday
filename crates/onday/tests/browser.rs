@@ -161,6 +161,16 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                      window.__appReady = true;</script>"
                         .to_string(),
                 ),
+                // A frame that may run no script, as an email preview is.
+                "/sealed" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><title>Sealed</title>\
+                     <iframe id=\"sealed\" sandbox srcdoc=\"<p>sealed</p>\"></iframe><script>\
+                     document.getElementById('sealed').addEventListener('load', () => { window.sealedLoaded = true; });\
+                     </script>"
+                        .to_string(),
+                ),
                 "/script-redirect" => (
                     "200 OK",
                     "text/html; charset=utf-8",
@@ -306,6 +316,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let page = context.page().await?;
     page.set_default_timeout(Duration::from_secs(10));
     redirects(&page, base).await?;
+    sealed_frame(&page, base, browser.engine()).await?;
     warming(&page, base, coverage.navigation_events).await?;
     page.goto(base, WaitUntil::Load).await?;
     expect_page(&page).to_have_title("Onday fixture").await?;
@@ -985,6 +996,52 @@ async fn redirects(page: &Page, base: &str) -> Result<()> {
             "navigating to {unreachable} took {:?} to fail",
             started.elapsed()
         );
+    }
+    Ok(())
+}
+
+const SEALED_LOADED: &str = "window.sealedLoaded === true";
+
+/// A frame that may run no script holds none of the page's, so whatever it
+/// reports is the browser refusing onday's preload scripts: WebKit logs that
+/// refusal as the page's console error, in the words it uses for the page's
+/// own, and the other engines say nothing.
+async fn sealed_frame(page: &Page, base: &str, engine: Engine) -> Result<()> {
+    page.goto(&format!("{base}/sealed"), WaitUntil::Load)
+        .await?;
+    let loaded = onday::poll_until(
+        || async {
+            page.evaluate::<bool>(SEALED_LOADED)
+                .await
+                .is_ok_and(|loaded| loaded)
+        },
+        Duration::from_secs(5),
+        onday::Backoff::FAST,
+    )
+    .await;
+    ensure!(
+        loaded,
+        "the sealed frame never loaded: {:?}",
+        page.evaluate::<bool>(SEALED_LOADED).await
+    );
+    let refusal_seen = || async {
+        page.console_messages(0).await.is_ok_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.text.contains("sandboxed"))
+        })
+    };
+    match engine {
+        Engine::Webkit => ensure!(
+            onday::poll_until(refusal_seen, Duration::from_secs(5), onday::Backoff::FAST).await,
+            "WebKit no longer reports refusing onday's preload scripts in a sealed frame: {:?}",
+            page.console_messages(0).await?
+        ),
+        Engine::Chromium | Engine::Firefox | Engine::Safari => ensure!(
+            !refusal_seen().await,
+            "the sealed frame logged {:?}",
+            page.console_messages(0).await?
+        ),
     }
     Ok(())
 }

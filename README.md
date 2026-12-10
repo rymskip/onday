@@ -43,7 +43,10 @@ silently skipped.
   <https://webkit.org/build-archives/> and unpack it in onday's drivers directory as
   `webkit-<build>`, where onday finds the newest, or pass its `Release/minidriver` as
   `DriverSource::Binary`; its BiDi needs macOS 26. Elsewhere it runs WebKitGTK's
-  `WebKitWebDriver` and `MiniBrowser`.
+  `WebKitWebDriver` and `MiniBrowser`. Its preload scripts run in the page's globals, so in
+  a frame sandboxed without `allow-scripts` WebKit refuses them and logs "Blocked script
+  execution in ..." as the page's console error, in the words it uses for the page's own
+  scripts.
 - `Engine::Safari` drives the installed Safari through `/usr/bin/safaridriver`, over
   Classic, after "Allow remote automation" is turned on in Safari's Develop settings.
   Safari allows one automation session per machine, so a second browser or context is
