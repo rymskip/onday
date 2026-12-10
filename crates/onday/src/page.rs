@@ -24,7 +24,8 @@ use crate::channel::BidiChannel;
 use crate::context::{BrowserContext, ContextInner};
 use crate::engine::Engine;
 use crate::events::{
-    ConsoleMessage, Dialog, DialogPolicy, LoadPhase, NavigationState, NetworkEntry, PageEvents,
+    ConsoleMessage, Dialog, DialogPolicy, Header, LoadPhase, NavigationState, NetworkEntry,
+    PageEvents,
 };
 use crate::frame::{Frame, FrameRegistry, FrameTarget};
 use crate::hooks::AppHooks;
@@ -433,6 +434,9 @@ struct CapturedRequest {
     error: Option<String>,
     duration_ms: u64,
     time: u64,
+    /// The response's headers, as far as the page may read them.
+    #[serde(default)]
+    headers: Vec<Header>,
     #[serde(default)]
     leaving: bool,
 }
@@ -2368,7 +2372,7 @@ impl Page {
                 settled_at: Some(request.time.saturating_add(request.duration_ms)),
                 duration_ms: Some(request.duration_ms),
                 request_headers: Vec::new(),
-                response_headers: Vec::new(),
+                response_headers: request.headers,
                 initiator_type: None,
                 leaving: request.leaving,
             });

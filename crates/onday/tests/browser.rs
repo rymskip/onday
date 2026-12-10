@@ -202,7 +202,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                 _ => ("404 Not Found", "text/plain", "missing".to_string()),
             };
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nx-fixture: served\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             if let Err(error) = stream.write_all(response.as_bytes()).await {
@@ -722,9 +722,14 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     let settled = onday::poll_until(
         || async {
             page.network_requests(0).await.is_ok_and(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.url.ends_with("/api/data") && entry.status == Some(200))
+                entries.iter().any(|entry| {
+                    entry.url.ends_with("/api/data")
+                        && entry.status == Some(200)
+                        && entry.response_headers.iter().any(|header| {
+                            header.name.eq_ignore_ascii_case("x-fixture")
+                                && header.value == "served"
+                        })
+                })
             })
         },
         Duration::from_secs(5),

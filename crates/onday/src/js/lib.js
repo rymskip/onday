@@ -1430,7 +1430,8 @@
             const url = typeof input === 'string' ? input : (input && input.url) || String(input);
             const started = Date.now();
             return originalFetch.apply(window, arguments).then((res) => {
-                record('network', { method, url: res.url || url, status: res.status, error: null, durationMs: Date.now() - started, time: started });
+                const headers = [...res.headers].map(([name, value]) => ({ name, value }));
+                record('network', { method, url: res.url || url, status: res.status, error: null, durationMs: Date.now() - started, time: started, headers });
                 return res;
             }, (err) => {
                 record('network', { method, url, status: null, error: String(err), durationMs: Date.now() - started, time: started });
@@ -1450,6 +1451,10 @@
                 this.addEventListener('loadend', () => record('network', {
                     method: meta.method, url: this.responseURL || meta.url, status: this.status || null,
                     error: this.status ? null : 'request failed', durationMs: Date.now() - started, time: started,
+                    headers: this.getAllResponseHeaders().split('\r\n').flatMap((line) => {
+                        const colon = line.indexOf(':');
+                        return colon > 0 ? [{ name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() }] : [];
+                    }),
                 }));
             }
             return send.apply(this, arguments);
