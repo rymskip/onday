@@ -37,7 +37,7 @@ pub fn install_call() -> String {
     format!("function() {{\n{}\nreturn true;\n}}", runtime().guard)
 }
 
-fn runtime_check() -> String {
+pub fn runtime_check() -> String {
     format!(
         "if (!window.__onday || window.__onday.version !== '{}') return '{RUNTIME_MISSING}';",
         runtime().version

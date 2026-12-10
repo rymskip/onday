@@ -23,8 +23,8 @@ silently skipped.
 | | BiDi (Chrome, Firefox) | BiDi (WebKit) | Classic (Chrome, Safari) |
 |---|---|---|---|
 | Contexts | user contexts in one browser | one browser each | one browser each; Safari has one in all |
-| Console | live events | live events | in-page capture, read on demand |
-| Network | live events | in-page capture, read on demand | in-page capture, read on demand |
+| Console | live events | live events | in-page capture from onday's first call into a document, read on demand |
+| Network | live events | in-page capture from document start, read on demand | in-page capture from onday's first call into a document, read on demand |
 | Init scripts | preload scripts at document start | preload scripts at document start | replayed before each command |
 | Runtime | in its own sandbox | in the page's globals | in the page's globals |
 | Request interception | `page.route` | not available | not available |

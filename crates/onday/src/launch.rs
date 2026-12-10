@@ -33,6 +33,10 @@ pub struct Coverage {
     /// Requests arrive as live events, in flight included. Otherwise the page
     /// records its own fetch and XHR calls and reports each once it settles.
     pub live_network: bool,
+    /// The console and the page's own requests are captured from the document's
+    /// first script. Otherwise capture starts at onday's first call into the
+    /// document, and what the page does while it loads is missed.
+    pub load_capture: bool,
     /// `Page::route` can intercept requests.
     pub interception: bool,
     /// `Browser::new_context` isolates a context inside the one browser rather
@@ -68,6 +72,8 @@ impl Coverage {
             sandbox: full_bidi,
             navigation_events: protocol == Protocol::Bidi,
             live_network: full_bidi,
+            // Classic has no preload scripts to install the capture before the page runs.
+            load_capture: protocol == Protocol::Bidi,
             interception: full_bidi,
             user_contexts: full_bidi,
             extra_contexts: match engine {

@@ -1608,7 +1608,9 @@ async fn safari_navigates_without_waiting_for_load() -> Result<()> {
 
 /// What a page logs once a navigation away from it has begun is marked as the
 /// leaving page's, and what the page it lands on logs is not. Firefox cancels the
-/// leaving page's fetch and runs its handler; Chromium may never run it.
+/// leaving page's fetch and runs its handler; Chromium may never run it. Where
+/// capture misses what a page does while it loads, the scenario does it once the
+/// page has loaded.
 async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
     install_tracing();
     let base = serve().await?;
@@ -1625,8 +1627,18 @@ async fn messages_of_a_leaving_page(engine: Engine) -> Result<()> {
         page.set_default_timeout(Duration::from_secs(10));
         page.goto(&format!("{base}/leaving"), WaitUntil::Ready)
             .await?;
+        if !browser.coverage().load_capture {
+            page.evaluate::<bool>(
+                "(() => { fetch('/api/slow').catch((error) => console.error('left before the answer', String(error))); return true; })()",
+            )
+            .await?;
+        }
         page.goto(&format!("{base}/second"), WaitUntil::Ready)
             .await?;
+        if !browser.coverage().load_capture {
+            page.evaluate::<bool>("(() => { console.error('second page error'); return true; })()")
+                .await?;
+        }
         let arrived = onday::poll_until(
             || async {
                 page.console_messages(0).await.is_ok_and(|messages| {

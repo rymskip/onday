@@ -1662,16 +1662,17 @@ impl Page {
         self.inner.frames.by_prefix(prefix)
     }
 
-    /// Classic has no preload scripts: every call first runs the init scripts and, in a
-    /// top document that has the runtime, installs the capture hooks. Frames skip the
-    /// capture because they share the top document's sessionStorage buffers.
+    /// Classic has no preload scripts: every call first runs the init scripts and, in the
+    /// top document, installs the capture hooks before the caller's script runs. Frames
+    /// skip the capture because they share the top document's sessionStorage buffers.
     fn classic_prelude(&self, frame: &Frame) -> String {
         let init = js::init_prelude(&self.context.init_scripts());
         if frame.target == FrameTarget::Top {
-            // Outside the once-per-document init block: a call that runs before the
-            // runtime is installed must not use up the document's only chance.
+            // A top document without the runtime answers that it is missing, so even a
+            // call that needs none of it gets the runtime and the capture first.
             format!(
-                "{init}\nif (window.__onday) window.__onday.installCapture({{ console: true }});"
+                "{check}\n{init}\nwindow.__onday.installCapture({{ console: true }});",
+                check = js::runtime_check(),
             )
         } else {
             init
