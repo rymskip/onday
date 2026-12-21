@@ -457,6 +457,8 @@ struct CapturedConsole {
     time: u64,
     #[serde(default)]
     leaving: bool,
+    #[serde(default)]
+    uncaught: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,6 +470,8 @@ struct CapturedRequest {
     error: Option<String>,
     duration_ms: u64,
     time: u64,
+    /// `fetch` or `xmlhttprequest`.
+    initiator: String,
     /// The response's headers, as far as the page may read them.
     #[serde(default)]
     headers: Vec<Header>,
@@ -2564,6 +2568,7 @@ impl Page {
                 location: None,
                 stack: Vec::new(),
                 leaving: message.leaving,
+                uncaught: message.uncaught,
             });
         }
         for request in drained.network {
@@ -2581,7 +2586,7 @@ impl Page {
                 duration_ms: Some(request.duration_ms),
                 request_headers: Vec::new(),
                 response_headers: request.headers,
-                initiator_type: None,
+                initiator_type: Some(request.initiator),
                 leaving: request.leaving,
             });
         }

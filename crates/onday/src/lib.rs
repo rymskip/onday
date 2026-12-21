@@ -30,6 +30,7 @@ pub mod locator;
 pub mod page;
 pub mod poll;
 pub mod route;
+pub mod settle;
 pub mod warm;
 pub mod webauthn;
 
@@ -63,6 +64,7 @@ pub use locator::{
 pub use page::{Keyboard, Mouse, MouseButton, Page, ScreenshotOptions, Touchscreen, WaitUntil};
 pub use poll::{Backoff, poll_until, poll_until_blocking, poll_until_ok, poll_until_reporting};
 pub use route::{Fulfill, InterceptedRequest, RouteAction, RouteHandler};
+pub use settle::{Absence, CutShort, Settled};
 pub use webauthn::{Authenticator, VirtualAuthenticatorOptions};
 
 /// Common imports.

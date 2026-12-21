@@ -218,6 +218,15 @@ pub struct WaitParams {
     #[schemars(description = "Give up after this many seconds (default 30)")]
     #[serde(default)]
     pub timeout: Option<f64>,
+    #[schemars(
+        description = "For text and selector: answer early once the page has settled without it, a request or script fails, or the page leaves its origin (default true). Pass false to wait until the timeout, for content the server pushes to a quiet page, as over a WebSocket"
+    )]
+    #[serde(default = "enabled")]
+    pub until_settled: bool,
+}
+
+const fn enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

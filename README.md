@@ -131,6 +131,14 @@ The browser window is visible by default; `--headless` (or `ONDAY_HEADLESS`) hid
 session another live process holds is reported by the first browser tool. Until the
 directory exists, the server logs to stderr.
 
+`browser_wait_for` answers as soon as the outcome is clear. When the page has settled
+without the text or selector it waits for, with nothing in flight and nothing changing
+for 1.5 seconds, it answers without an error that the target is not there and names the
+closest matches. When a fetch or XHR answers 4xx or 5xx, a script throws, or the page
+moves to another origin, it fails and says which. Content a server pushes to a quiet
+page, as over a WebSocket, needs `until_settled: false`, which waits until the timeout.
+In Rust these are `Locator::wait_for_settled` and `Locator::wait_for`.
+
 The tools follow playwright-mcp's names, plus:
 
 - `browser_launch` switches engine at runtime. With `profile_from`, it replaces this

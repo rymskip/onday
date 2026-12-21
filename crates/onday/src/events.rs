@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -49,6 +50,10 @@ pub struct ConsoleMessage {
     /// that report them; nobody sees that document again.
     #[serde(default)]
     pub leaving: bool,
+    /// An error the page threw and did not catch, or a promise it left rejected,
+    /// rather than a call to `console`.
+    #[serde(default)]
+    pub uncaught: bool,
 }
 
 /// An HTTP header.
@@ -201,8 +206,18 @@ struct History {
     network: VecDeque<NetworkEntry>,
     next_console: u64,
     next_network: u64,
+    /// When a fetch or XHR last started or settled.
+    last_fetch: Option<Instant>,
     /// The frame that made each request still in flight, by the request's id.
     makers: HashMap<String, BrowsingContextId>,
+}
+
+impl History {
+    fn note_fetch(&mut self, entry: &NetworkEntry) {
+        if entry.is_fetch() {
+            self.last_fetch = Some(Instant::now());
+        }
+    }
 }
 
 /// The event history and live channels of one page.
@@ -247,6 +262,7 @@ impl PageEvents {
         text: String,
         timestamp: u64,
         stack: Vec<String>,
+        uncaught: bool,
     ) {
         let leaving = self.navigation.borrow().phase == LoadPhase::Started;
         self.push_console_message(ConsoleMessage {
@@ -257,6 +273,7 @@ impl PageEvents {
             location: stack.first().cloned(),
             stack,
             leaving,
+            uncaught,
         });
     }
 
@@ -288,6 +305,7 @@ impl PageEvents {
         }
         history.next_network = history.next_network.saturating_add(1);
         entry.seq = history.next_network;
+        history.note_fetch(&entry);
         history.makers.insert(entry.id.clone(), context);
         history.network.push_back(entry);
         if history.network.len() > NETWORK_CAP
@@ -328,6 +346,10 @@ impl PageEvents {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
+    pub(crate) fn last_fetch(&self) -> Option<Instant> {
+        self.lock_history().last_fetch
+    }
+
     /// URLs of the fetch and XHR requests still in flight.
     pub(crate) fn open_fetches(&self) -> Vec<String> {
         self.lock_history()
@@ -354,6 +376,7 @@ impl PageEvents {
                 entry.clone()
             });
             if let Some(entry) = &settled {
+                history.note_fetch(entry);
                 history.makers.remove(&entry.id);
             }
             settled
@@ -369,6 +392,7 @@ impl PageEvents {
         let mut history = self.lock_history();
         history.next_network = history.next_network.saturating_add(1);
         entry.seq = history.next_network;
+        history.note_fetch(&entry);
         history.network.push_back(entry.clone());
         if history.network.len() > NETWORK_CAP {
             history.network.pop_front();
@@ -664,10 +688,12 @@ impl EventHub {
             })
             .unwrap_or_default();
         let mut text = with_contents(event.text.unwrap_or_default(), &event.args);
-        if event.kind == "javascript" && !text.starts_with("Uncaught") {
+        // Firefox also reports what its parser warns of as `javascript`.
+        let uncaught = event.kind == "javascript" && event.level == "error";
+        if uncaught && !text.starts_with("Uncaught") {
             text = format!("Uncaught {text}");
         }
-        page.push_console(event.level, text, event.timestamp, stack);
+        page.push_console(event.level, text, event.timestamp, stack, uncaught);
     }
 
     fn on_network(self: &Arc<Self>, event: RawEvent) {

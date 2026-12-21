@@ -274,6 +274,15 @@ struct Checks {
     force: bool,
 }
 
+/// Where a selector led.
+pub(crate) struct Search {
+    /// The documents it was searched in, from the top one down.
+    pub(crate) frames: Vec<Frame>,
+    /// The part of it searched for in the last of them.
+    pub(crate) rest: String,
+    pub(crate) elements: Vec<ElementRef>,
+}
+
 /// A selector bound to a page. Nothing is resolved until an action or query runs.
 #[derive(Debug, Clone)]
 pub struct Locator {
@@ -365,7 +374,12 @@ impl Locator {
 
     /// Every match, following the selector into frames as it steps through them.
     async fn resolve_all(&self) -> Result<Vec<ElementRef>> {
+        Ok(self.search().await?.elements)
+    }
+
+    pub(crate) async fn search(&self) -> Result<Search> {
         let mut frame = Frame::top();
+        let mut searched = vec![frame.clone()];
         let mut selector = self.selector.clone();
         loop {
             let resolution = self
@@ -374,7 +388,13 @@ impl Locator {
                 .await
                 .with_context(|| format!("resolve {}", self.selector))?;
             match resolution {
-                Resolution::Elements(elements) => return Ok(elements),
+                Resolution::Elements(elements) => {
+                    return Ok(Search {
+                        frames: searched,
+                        rest: selector,
+                        elements,
+                    });
+                }
                 Resolution::Enter { mut frames, rest } => {
                     if frames.len() > 1 {
                         let mut matches = Vec::new();
@@ -396,6 +416,7 @@ impl Locator {
                     selector = rest;
                 }
             }
+            searched.push(frame.clone());
         }
     }
 
@@ -449,7 +470,7 @@ impl Locator {
         }
     }
 
-    fn timeout(&self, explicit: Option<Duration>) -> Duration {
+    pub(crate) fn timeout(&self, explicit: Option<Duration>) -> Duration {
         explicit
             .or(self.timeout)
             .unwrap_or_else(|| self.page.default_timeout())
@@ -1536,7 +1557,7 @@ fn is_target_replaced(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
-fn is_browser_gone(error: &anyhow::Error) -> bool {
+pub(crate) fn is_browser_gone(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::channel::BrowserGone>()
         .is_some()

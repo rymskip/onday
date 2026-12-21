@@ -7,14 +7,17 @@
 //! from the environment, as it does for an agent.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use futures_util::{SinkExt, StreamExt};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
 
 const PLAIN: &str = "<!doctype html><title>Plain</title><h1>Plain page</h1>\
     <script>console.log('plain page loaded')</script>";
@@ -29,16 +32,47 @@ const POINTER: &str = "<!doctype html><title>Pointer</title><style>\
     <script>tapped.addEventListener('pointerup', (event) => {\
     tapped.textContent = 'By ' + event.pointerType })</script>";
 
+/// A page that is done as soon as it loads.
+const STILL: &str = "<!doctype html><title>Still</title><h1>Order complete</h1>\
+    <button data-testid=order-submit>Place order</button>\
+    <p id=secret hidden>Members only</p>";
+
+/// Content that comes 3 seconds in, twice the time a page takes to count as settled.
+const LATE: &str = "<!doctype html><title>Late</title><p id=out>Loading</p>\
+    <p id=waiting hidden>Shown at last</p>\
+    <script>fetch('/slow').then((answer) => answer.text())\
+    .then((text) => { out.textContent = text });\
+    setTimeout(() => { waiting.hidden = false }, 5000)</script>";
+
+/// Content a socket brings to a page that has been quiet for 4 seconds.
+const PUSHED: &str = "<!doctype html><title>Pushed</title><p id=out>Connected</p>\
+    <script>new WebSocket('ws://__SOCKET__').onmessage = (message) => {\
+    out.textContent = message.data }</script>";
+
+const BROKEN: &str = "<!doctype html><title>Broken</title><p id=out>Loading</p>\
+    <script>fetch('/broken').then((answer) => {\
+    if (!answer.ok) out.textContent = 'Could not load your orders' })</script>";
+
+const THROWING: &str = "<!doctype html><title>Throwing</title>\
+    <script>fetch('/slow').then(() => setTimeout(() => {\
+    throw new Error('the cart is missing') }))</script>";
+
+const LEAVING: &str = "<!doctype html><title>Leaving</title>\
+    <script>fetch('/slow').then(() => { location.href = '__ELSEWHERE__/plain' })</script>";
+
 /// Serve the fixture pages; answers the server's origin.
 async fn serve() -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind the fixture server")?;
     let address = listener.local_addr().context("fixture address")?;
+    let elsewhere = format!("http://localhost:{}", address.port());
+    let socket = push_late().await?;
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let (elsewhere, socket) = (elsewhere.clone(), socket.clone());
             tokio::spawn(async move {
-                if let Err(error) = answer(stream).await {
+                if let Err(error) = answer(stream, &elsewhere, &socket).await {
                     eprintln!("fixture request failed: {error:#}");
                 }
             });
@@ -47,7 +81,34 @@ async fn serve() -> Result<String> {
     Ok(format!("http://{address}"))
 }
 
-async fn answer(mut stream: TcpStream) -> Result<()> {
+/// A WebSocket server that sends one message, 4 seconds after a page connects;
+/// answers its address.
+async fn push_late() -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind the socket server")?;
+    let address = listener.local_addr().context("socket address")?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let pushed = async {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await?;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    socket.send(Message::text("Pushed over a socket")).await?;
+                    // Held open until the page goes.
+                    while socket.next().await.transpose()?.is_some() {}
+                    anyhow::Ok(())
+                };
+                if let Err(error) = pushed.await {
+                    eprintln!("fixture socket ended: {error:#}");
+                }
+            });
+        }
+    });
+    Ok(address.to_string())
+}
+
+async fn answer(mut stream: TcpStream, elsewhere: &str, socket: &str) -> Result<()> {
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -58,10 +119,27 @@ async fn answer(mut stream: TcpStream) -> Result<()> {
         request.extend(buffer.iter().take(read));
     }
     let head = String::from_utf8_lossy(&request);
-    let (status, kind, body) = match head.split_whitespace().nth(1) {
-        Some("/plain") => ("200 OK", "text/html; charset=utf-8", PLAIN),
-        Some("/pointer") => ("200 OK", "text/html; charset=utf-8", POINTER),
-        _ => ("404 Not Found", "text/plain", "missing"),
+    let path = head.split_whitespace().nth(1).unwrap_or_default();
+    if matches!(path, "/slow" | "/broken") {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let html = "text/html; charset=utf-8";
+    let (status, kind, body) = match path {
+        "/plain" => ("200 OK", html, PLAIN.to_owned()),
+        "/pointer" => ("200 OK", html, POINTER.to_owned()),
+        "/still" => ("200 OK", html, STILL.to_owned()),
+        "/late" => ("200 OK", html, LATE.to_owned()),
+        "/pushed" => ("200 OK", html, PUSHED.replace("__SOCKET__", socket)),
+        "/orders" => ("200 OK", html, BROKEN.to_owned()),
+        "/throwing" => ("200 OK", html, THROWING.to_owned()),
+        "/leaving" => ("200 OK", html, LEAVING.replace("__ELSEWHERE__", elsewhere)),
+        "/slow" => ("200 OK", "text/plain", "Loaded late".to_owned()),
+        "/broken" => (
+            "500 Internal Server Error",
+            "text/plain",
+            "broken".to_owned(),
+        ),
+        _ => ("404 Not Found", "text/plain", "missing".to_owned()),
     };
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -189,7 +267,7 @@ async fn outlive_the_directory(server: &Server, base: &str) -> Result<()> {
                 read(&directory.join("logs").join(name)).is_ok_and(|log| log.contains("plain"))
             })
         },
-        std::time::Duration::from_secs(5),
+        Duration::from_secs(5),
         onday::Backoff::FAST,
     )
     .await;
@@ -230,7 +308,7 @@ async fn scrolled(server: &Server, expected: &str) -> Result<()> {
                 Err(_) => false,
             }
         },
-        std::time::Duration::from_secs(5),
+        Duration::from_secs(5),
         onday::Backoff::FAST,
     )
     .await;
@@ -299,4 +377,114 @@ async fn firefox_scrolls_and_taps() -> Result<()> {
 #[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_scrolls_and_refuses_a_tap() -> Result<()> {
     scrolls_and_taps("webkit", false).await
+}
+
+/// Open `path`, then wait on it; answers what the wait said and how long it took.
+async fn wait_on(
+    server: &Server,
+    base: &str,
+    path: &str,
+    wait: serde_json::Value,
+) -> Result<(Answer, Duration)> {
+    let page = serde_json::json!({ "url": format!("{base}{path}") });
+    server.call("browser_navigate", page).await?.ok()?;
+    let started = Instant::now();
+    let answer = server.call("browser_wait_for", wait).await?;
+    Ok((answer, started.elapsed()))
+}
+
+async fn wait_until_settled(server: &Server, base: &str) -> Result<()> {
+    // The timeout is 30 seconds, so an answer within this came early.
+    let early = Duration::from_secs(10);
+
+    let (answer, took) = wait_on(
+        server,
+        base,
+        "/still",
+        serde_json::json!({ "text": "Order completed" }),
+    )
+    .await?;
+    let report = answer.ok()?;
+    ensure!(
+        report.contains("is not on the page")
+            && report.contains("text=\"Order complete\"")
+            && report.contains("Title: Still")
+            && report.contains("until_settled"),
+        "text that never comes: {report}"
+    );
+    ensure!(took < early, "text that never comes took {took:?}");
+
+    let submit = serde_json::json!({ "selector": "testid=submit-order" });
+    let report = server.call("browser_wait_for", submit).await?.ok()?;
+    ensure!(
+        report.contains("testid=\"order-submit\""),
+        "a testid that never comes: {report}"
+    );
+
+    // What is there but hidden may still be shown, so only the timeout ends it.
+    let hidden = serde_json::json!({ "text": "Members only", "timeout": 4 });
+    let answer = server.call("browser_wait_for", hidden).await?;
+    ensure!(
+        answer.failed && answer.text.contains("matches but is not visible"),
+        "hidden text: {answer:?}"
+    );
+
+    for text in ["Loaded late", "Shown at last"] {
+        let wait = serde_json::json!({ "text": text });
+        let (answer, _) = wait_on(server, base, "/late", wait).await?;
+        let report = answer.ok()?;
+        ensure!(report.starts_with("Waited"), "{text}: {report}");
+    }
+
+    let pushed = serde_json::json!({ "text": "Pushed over a socket", "until_settled": false });
+    let (answer, _) = wait_on(server, base, "/pushed", pushed).await?;
+    let report = answer.ok()?;
+    ensure!(report.starts_with("Waited"), "pushed text: {report}");
+
+    let shown = serde_json::json!({ "text": "Could not load your orders" });
+    let (answer, _) = wait_on(server, base, "/orders", shown).await?;
+    let report = answer.ok()?;
+    ensure!(report.starts_with("Waited"), "an awaited error: {report}");
+
+    for (path, reason) in [
+        ("/orders", "/broken answered 500"),
+        ("/throwing", "the cart is missing"),
+        ("/leaving", "http://localhost"),
+    ] {
+        let wait = serde_json::json!({ "text": "Total: 40" });
+        let (answer, took) = wait_on(server, base, path, wait).await?;
+        ensure!(
+            answer.failed && answer.text.contains(reason) && answer.text.contains("### Page"),
+            "{path}: {answer:?}"
+        );
+        ensure!(took < early, "{path} took {took:?}");
+    }
+    Ok(())
+}
+
+async fn waits_until_settled(engine: &str) -> Result<()> {
+    let base = serve().await?;
+    let server = Server::start("settled", engine).await?;
+    let outcome = wait_until_settled(&server, &base).await;
+    let stopped = server.stop().await;
+    outcome?;
+    stopped
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_waits_until_settled() -> Result<()> {
+    waits_until_settled("chromium").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_waits_until_settled() -> Result<()> {
+    waits_until_settled("firefox").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_waits_until_settled() -> Result<()> {
+    waits_until_settled("webkit").await
 }

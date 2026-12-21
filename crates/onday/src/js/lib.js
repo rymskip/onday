@@ -54,7 +54,12 @@
         return r.width > 0 && r.height > 0;
     }
 
+    // Set while `hiddenMatch` resolves a selector: what is hidden then matches
+    // as if it showed.
+    let hiddenCounts = false;
+
     function isHiddenForAria(el) {
+        if (hiddenCounts) return false;
         if (el.hidden || el.getAttribute('aria-hidden') === 'true' || el.inert) return true;
         const cs = getComputedStyle(el);
         return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
@@ -426,10 +431,20 @@
         return t => normalize(t).toLowerCase().includes(needle);
     }
 
+    // An element's text as written, hidden parts and all, less what never shows.
+    function writtenText(el) {
+        return childNodesFlat(el).map(child => {
+            if (child.nodeType === 3) return child.textContent;
+            if (child.nodeType !== 1 || SKIP_TAGS.has(child.tagName.toLowerCase())) return '';
+            return writtenText(child);
+        }).join('');
+    }
+
     function elementText(el) {
         const tag = el.tagName;
         if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase())) return el.value;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return '';
+        if (hiddenCounts) return writtenText(el);
         return typeof el.innerText === 'string' ? el.innerText : el.textContent;
     }
 
@@ -600,6 +615,7 @@
                 continue;
             }
             if (engine === 'visible') {
+                if (hiddenCounts) continue;
                 const want = body !== 'false';
                 current = current.filter(e => isVisible(e) === want);
                 continue;
@@ -622,6 +638,146 @@
             current = next;
         }
         return ['elements', ...current.filter(n => n && n.nodeType === 1)];
+    }
+
+    // ── settling ──────────────────────────────────────────────────────────
+    // What a wait asks of a document: whether it is still changing, and, once it
+    // is not, what in it the selector may have meant.
+
+    // A watch nobody has read for this long belongs to a wait that is over.
+    const WATCH_IDLE_MS = 5000;
+    let watch = null;
+
+    function startWatch(now) {
+        const started = { changed: now, read: now, roots: new WeakSet(), observer: null };
+        started.observer = new MutationObserver(() => {
+            started.changed = performance.now();
+            if (started.changed - started.read < WATCH_IDLE_MS) return;
+            started.observer.disconnect();
+            if (watch === started) watch = null;
+        });
+        return started;
+    }
+
+    // Mutations do not cross a shadow boundary, and attaching a root is not one,
+    // so each read looks for roots the watch does not cover yet.
+    function watchRoot(root, now) {
+        if (!watch.roots.has(root)) {
+            watch.roots.add(root);
+            watch.changed = now;
+            watch.observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
+        }
+        for (const el of root.querySelectorAll('*')) if (el.shadowRoot) watchRoot(el.shadowRoot, now);
+    }
+
+    function documentState() {
+        const now = performance.now();
+        if (!watch) watch = startWatch(now);
+        watch.read = now;
+        watchRoot(document, now);
+        return {
+            quietMs: Math.floor(now - watch.changed),
+            complete: document.readyState === 'complete',
+            origin: location.origin,
+            openRequests: window.__ondayOpenRequests ? [...window.__ondayOpenRequests.values()] : [],
+        };
+    }
+
+    // The first match when hidden elements count, described; null without one.
+    function hiddenMatch(selector, testIdAttr, prefix) {
+        hiddenCounts = true;
+        try {
+            const [tag, ...found] = resolve(selector, testIdAttr, prefix);
+            const match = found.find(item => typeof item !== 'string');
+            return tag !== 'frame' && match ? describe(match) : null;
+        } finally {
+            hiddenCounts = false;
+        }
+    }
+
+    // The words of a text, a testid or an id, whatever joins them.
+    function wordsOf(text) {
+        return text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    }
+
+    function letterPairs(words) {
+        const text = words.join(' ');
+        const pairs = new Map();
+        for (let i = 0; i + 1 < text.length; i++) {
+            const pair = text.slice(i, i + 2);
+            pairs.set(pair, (pairs.get(pair) || 0) + 1);
+        }
+        return { pairs, count: Math.max(text.length - 1, 0) };
+    }
+
+    // From 0 to 1: how many letter pairs two texts share (Dice's coefficient),
+    // or, for a phrase inside a longer text, how many of the wanted words.
+    function likeness(wanted, offered) {
+        const left = letterPairs(wanted), right = letterPairs(offered);
+        if (!left.count || !right.count) return wanted.join(' ') === offered.join(' ') ? 1 : 0;
+        let shared = 0;
+        for (const [pair, count] of left.pairs) shared += Math.min(count, right.pairs.get(pair) || 0);
+        const telling = wanted.filter(word => word.length > 2);
+        const found = telling.filter(word => offered.includes(word)).length;
+        return Math.max(2 * shared / (left.count + right.count), telling.length ? 0.8 * found / telling.length : 0);
+    }
+
+    // The first step of the chain that matches nothing: its engine and its words.
+    function sought(selector, testIdAttr, prefix) {
+        const parts = splitChain(selector);
+        let missing = parts.findIndex((_, i) => {
+            const found = resolve(parts.slice(0, i + 1).join(' >> '), testIdAttr, prefix);
+            return found[0] === 'elements' && found.length === 1;
+        });
+        if (missing < 0) missing = parts.length - 1;
+        while (missing > 0 && ['nth', 'visible'].includes(parsePart(parts[missing]).engine)) missing--;
+        const { engine, body } = parsePart(parts[missing]);
+        if (engine === 'role') {
+            const spec = parseRole(body);
+            const name = spec.attrs.find(attr => attr.name === 'name');
+            return { engine, words: wordsOf(name && name.value ? unquote(name.value) : spec.role) };
+        }
+        if (engine !== 'css') return { engine, words: wordsOf(unquote(body)) };
+        const named = [...body.matchAll(/"([^"]*)"|'([^']*)'|[#.]([\w-]+)/g)].map(match => match[1] || match[2] || match[3] || '');
+        return { engine, words: wordsOf(named.length ? named.join(' ') : body) };
+    }
+
+    const OFFERED_TEXT = 120;
+    const LIKE_ENOUGH = 0.35;
+
+    // The selectors an element could be asked for by, each with the text to compare.
+    function offers(el, testIdAttr) {
+        const out = [];
+        const role = getRole(el);
+        const name = role && role !== 'presentation' ? accName(el) : '';
+        if (name && name.length <= OFFERED_TEXT) out.push(['role=' + role + '[name=' + JSON.stringify(name) + ']', name]);
+        if ([...el.childNodes].some(child => child.nodeType === 3 && normalize(child.textContent))) {
+            const text = normalize(elementText(el));
+            const cut = text.length > OFFERED_TEXT;
+            if (text) out.push([cut ? 'text=' + text.slice(0, OFFERED_TEXT).trim() : 'text=' + JSON.stringify(text), text]);
+        }
+        const testId = el.getAttribute(testIdAttr);
+        if (testId) out.push(['testid=' + JSON.stringify(testId), testId]);
+        if (el.id) out.push(['#' + CSS.escape(el.id), el.id]);
+        return out;
+    }
+
+    // Selectors for up to `limit` visible elements closest to the one sought.
+    function nearest(selector, testIdAttr, prefix, limit) {
+        const { engine, words } = sought(selector, testIdAttr, prefix);
+        // Of an element's equally close offers, the kind asked for is the one given.
+        const asked = ([offer]) => offer.startsWith(engine + '=') ? 0 : 1;
+        const best = new Map();
+        for (const el of allElements(document)) {
+            if (SKIP_TAGS.has(el.tagName.toLowerCase()) || !isVisible(el)) continue;
+            let closest = null;
+            for (const [offer, text] of offers(el, testIdAttr).sort((left, right) => asked(left) - asked(right))) {
+                const score = likeness(words, wordsOf(text));
+                if (score >= LIKE_ENOUGH && (!closest || score > closest.score)) closest = { offer, score };
+            }
+            if (closest && !best.has(closest.offer)) best.set(closest.offer, closest.score);
+        }
+        return [...best].sort((left, right) => right[1] - left[1]).slice(0, limit).map(([offer]) => offer);
     }
 
     // ── actionability ─────────────────────────────────────────────────────
@@ -1415,6 +1571,9 @@
                 sessionStorage.setItem('__ondayNetwork', JSON.stringify(buffers.network));
             } catch (e) { /* quota or privacy mode */ }
         };
+        // By a key of their own, as two requests can share a URL.
+        const inFlight = new Map();
+        window.__ondayOpenRequests = inFlight;
         const fmt = (a) => {
             if (a === null || a === undefined) return String(a);
             if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
@@ -1428,20 +1587,24 @@
                     return original.apply(console, args);
                 };
             }
-            window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now() }));
-            window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now() }));
+            window.addEventListener('error', (e) => record('console', { level: 'error', text: 'Uncaught ' + e.message + ' at ' + e.filename + ':' + e.lineno, time: Date.now(), uncaught: true }));
+            window.addEventListener('unhandledrejection', (e) => record('console', { level: 'error', text: 'Unhandled rejection: ' + fmt(e.reason), time: Date.now(), uncaught: true }));
         }
         const originalFetch = window.fetch;
         window.fetch = function (input, init) {
             const method = ((init && init.method) || (typeof input === 'object' && input.method) || 'GET').toUpperCase();
             const url = typeof input === 'string' ? input : (input && input.url) || String(input);
             const started = Date.now();
+            const key = {};
+            inFlight.set(key, url);
             return originalFetch.apply(window, arguments).then((res) => {
+                inFlight.delete(key);
                 const headers = [...res.headers].map(([name, value]) => ({ name, value }));
-                record('network', { method, url: res.url || url, status: res.status, error: null, durationMs: Date.now() - started, time: started, headers });
+                record('network', { method, url: res.url || url, status: res.status, error: null, initiator: 'fetch', durationMs: Date.now() - started, time: started, headers });
                 return res;
             }, (err) => {
-                record('network', { method, url, status: null, error: String(err), durationMs: Date.now() - started, time: started });
+                inFlight.delete(key);
+                record('network', { method, url, status: null, error: String(err), initiator: 'fetch', durationMs: Date.now() - started, time: started });
                 throw err;
             });
         };
@@ -1455,7 +1618,11 @@
             const meta = this.__onday;
             if (meta) {
                 const started = Date.now();
+                const key = {};
+                inFlight.set(key, meta.url);
+                this.addEventListener('loadend', () => inFlight.delete(key), { once: true });
                 this.addEventListener('loadend', () => record('network', {
+                    initiator: 'xmlhttprequest',
                     method: meta.method, url: this.responseURL || meta.url, status: this.status || null,
                     error: this.status ? null : 'request failed', durationMs: Date.now() - started, time: started,
                     headers: this.getAllResponseHeaders().split('\r\n').flatMap((line) => {
@@ -1483,6 +1650,9 @@
         refOf,
         nextRef: () => nextRef,
         resolve,
+        documentState,
+        hiddenMatch,
+        nearest,
         snapshot,
         byRef,
         refFor,

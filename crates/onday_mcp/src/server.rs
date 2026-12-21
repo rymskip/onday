@@ -9,9 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use onday::{
-    Browser, ClickOptions, ContextOptions, DialogPolicy, DriverSource, ElementState, Engine,
-    Fulfill, Health, InterceptedRequest, LaunchOptions, Locator, MouseButton, Page, Protocol,
-    RouteAction, ScreenshotOptions, WaitUntil,
+    Absence, Browser, ClickOptions, ContextOptions, CutShort, DialogPolicy, DriverSource,
+    ElementState, Engine, Fulfill, Health, InterceptedRequest, LaunchOptions, Locator, MouseButton,
+    Page, Protocol, RouteAction, ScreenshotOptions, Settled, WaitUntil,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -39,6 +39,7 @@ const INSTRUCTIONS: &str = "Browser automation through onday (WebDriver BiDi, We
 - Target elements with a ref from browser_snapshot (e.g. \"e12\") or a selector: CSS, text=…, role=button[name=\"Save\"], testid=…, label=…, chained with >>.
 - Iframes, same- or cross-origin, appear in the snapshot under their iframe entry, with refs like \"f1e3\". A selector enters a frame when a >> step follows one: iframe[title=\"Editor\"] >> testid=save. Without that step a selector only searches the top document.
 - Actions auto-wait for the element to be visible, stable, enabled and unobscured, then use real pointer and key input.
+- browser_wait_for answers early, without an error, when the page has settled and what you wait for is not on it; it names the closest matches. It fails early when a request or script fails or the page leaves its origin. Pass until_settled: false for content pushed to a quiet page.
 - Mutating tools answer with the page URL, any open dialog (\"Modal state\"), new console messages and a fresh snapshot.
 - Console and network logs stream into the session's logs/ directory.
 - browser_tabs with action new and a container opens a tab in a named container: a context with its own cookies and storage, made the first time it is named. Safari, with one automation session per machine, has no containers. Tabs are listed with their container and selected by their listed number.
@@ -50,6 +51,73 @@ struct Running {
     console_seen: u64,
     network_seen: u64,
     streamed: HashSet<String>,
+}
+
+/// How much of the page's snapshot a report shows. The whole of it is saved either way.
+#[derive(Clone, Copy)]
+enum Tree {
+    Whole,
+    /// The first lines, for an answer that is not about the page's contents.
+    Opening,
+}
+
+/// The most lines of a snapshot [`Tree::Opening`] shows.
+const OPENING_LINES: usize = 60;
+
+impl Tree {
+    fn shown(self, tree: &str) -> String {
+        let left_out = match self {
+            Self::Whole => 0,
+            Self::Opening => tree.lines().count().saturating_sub(OPENING_LINES),
+        };
+        if left_out == 0 {
+            return tree.to_owned();
+        }
+        let mut shown = tree
+            .lines()
+            .take(OPENING_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        shown.push_str(&format!(
+            "\n# {left_out} more lines in snapshots/latest.yml, or call browser_snapshot"
+        ));
+        shown
+    }
+}
+
+/// How browser_wait_for ended, short of an error in the wait itself.
+enum Waited {
+    Held,
+    /// The page settled without `wanted`.
+    Absent {
+        wanted: String,
+        absence: Absence,
+    },
+}
+
+/// A duration an agent gave in seconds.
+fn seconds(name: &str, value: f64) -> Result<Duration> {
+    Duration::try_from_secs_f64(value).with_context(|| format!("{name}: {value} seconds"))
+}
+
+fn absent(wanted: &str, absence: &Absence) -> String {
+    let mut out = format!(
+        "{wanted} is not on the page, which has been quiet for {:.1}s: nothing in flight, nothing changing.",
+        absence.quiet.as_secs_f64()
+    );
+    if absence.nearest.is_empty() {
+        out.push_str("\nNothing on the page comes close to it.");
+    } else {
+        out.push_str("\nClosest on the page:");
+        for selector in &absence.nearest {
+            out.push_str("\n- ");
+            out.push_str(selector);
+        }
+    }
+    out.push_str(
+        "\nIf the server pushes it to a quiet page, as over a WebSocket, wait again with until_settled: false.",
+    );
+    out
 }
 
 /// How the browser launches. Kept across relaunches, so a browser that closed
@@ -272,8 +340,52 @@ impl OndayServer {
         }
     }
 
+    /// Wait for `wanted` to be visible, for no longer than the page could bring it
+    /// when `until_settled`.
+    async fn await_visible(wanted: Locator, until_settled: bool) -> Result<Waited> {
+        if !until_settled {
+            wanted.first().wait_for(ElementState::Visible).await?;
+            return Ok(Waited::Held);
+        }
+        Ok(match wanted.wait_for_settled().await? {
+            Settled::Visible => Waited::Held,
+            Settled::Absent(absence) => Waited::Absent {
+                wanted: wanted.selector().to_owned(),
+                absence,
+            },
+        })
+    }
+
+    async fn wait(page: &Page, params: &WaitParams) -> Result<Waited> {
+        let timeout = seconds("timeout", params.timeout.unwrap_or(30.0))?;
+        if let Some(time) = params.time {
+            tokio::time::sleep(seconds("time", time)?).await;
+        }
+        if let Some(text) = &params.text {
+            let wanted = page.get_by_text(text).with_timeout(timeout);
+            let waited = Self::await_visible(wanted, params.until_settled).await?;
+            if matches!(waited, Waited::Absent { .. }) {
+                return Ok(waited);
+            }
+        }
+        if let Some(text) = &params.text_gone {
+            page.get_by_text(text)
+                .first()
+                .with_timeout(timeout)
+                .wait_for(ElementState::Hidden)
+                .await?;
+        }
+        match &params.selector {
+            None => Ok(Waited::Held),
+            Some(selector) => {
+                let wanted = page.locator(selector.clone()).with_timeout(timeout);
+                Self::await_visible(wanted, params.until_settled).await
+            }
+        }
+    }
+
     /// URL, dialog, new console output and (unless a dialog blocks it) a snapshot.
-    async fn report(&self, page: &Page, snapshot: bool) -> Result<String> {
+    async fn report(&self, page: &Page, shown: Tree) -> Result<String> {
         let mut out = String::new();
         let dialog = page.dialog().await?;
         match (&dialog, page.url().await) {
@@ -306,12 +418,17 @@ impl OndayServer {
                 }
             }
         }
-        if snapshot && dialog.is_none() {
+        if dialog.is_none() {
             let tree = self.snapshot_with_retry(page).await?;
             let dir = self.session.dir().await?;
             std::fs::write(dir.snapshots().join("latest.yml"), &tree)
                 .context("save the snapshot")?;
-            write!(out, "\n### Snapshot\n```yaml\n{tree}\n```\n").context("format")?;
+            write!(
+                out,
+                "\n### Snapshot\n```yaml\n{}\n```\n",
+                shown.shown(&tree)
+            )
+            .context("format")?;
         }
         Ok(out)
     }
@@ -362,7 +479,7 @@ impl OndayServer {
     {
         let page = self.page().await?;
         let summary = action(page.clone()).await?;
-        let report = self.report(&page, true).await?;
+        let report = self.report(&page, Tree::Whole).await?;
         Ok(if summary.is_empty() {
             report
         } else {
@@ -580,7 +697,7 @@ impl OndayServer {
         let outcome = async {
             let page = self.page().await?;
             match params.reference {
-                None => self.report(&page, true).await,
+                None => self.report(&page, Tree::Whole).await,
                 Some(reference) => {
                     let tree = page.get_by_ref(&reference).snapshot().await?;
                     Ok(format!("```yaml\n{tree}\n```"))
@@ -868,42 +985,36 @@ impl OndayServer {
 
     #[tool(
         name = "browser_wait_for",
-        description = "Wait for text to appear or disappear, for a selector to become visible, or for a number of seconds."
+        description = "Wait for text to appear or disappear, for a selector to become visible, or for a number of seconds. A wait for text or a selector to appear ends as soon as the page has settled without it, and names the closest matches."
     )]
     async fn browser_wait_for(
         &self,
         Parameters(params): Parameters<WaitParams>,
     ) -> Result<CallToolResult, McpError> {
+        let page = match self.page().await {
+            Ok(page) => page,
+            Err(error) => return self.failure(error).await,
+        };
+        let waited = match Self::wait(&page, &params).await {
+            Ok(waited) => waited,
+            Err(error) if error.is::<CutShort>() => {
+                return match self.report(&page, Tree::Opening).await {
+                    Ok(report) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "{error:#}\n\n{report}"
+                    ))])),
+                    Err(unreported) => self.failure(error.context(format!("{unreported:#}"))).await,
+                };
+            }
+            Err(error) => return self.failure(error).await,
+        };
+        let (summary, shown) = match &waited {
+            Waited::Held => ("Waited".to_owned(), Tree::Whole),
+            Waited::Absent { wanted, absence } => (absent(wanted, absence), Tree::Opening),
+        };
         self.reply(
-            self.act(|page| async move {
-                let timeout = Duration::from_secs_f64(params.timeout.unwrap_or(30.0));
-                if let Some(seconds) = params.time {
-                    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
-                }
-                if let Some(text) = &params.text {
-                    page.get_by_text(text)
-                        .first()
-                        .with_timeout(timeout)
-                        .wait_for(ElementState::Visible)
-                        .await?;
-                }
-                if let Some(text) = &params.text_gone {
-                    page.get_by_text(text)
-                        .first()
-                        .with_timeout(timeout)
-                        .wait_for(ElementState::Hidden)
-                        .await?;
-                }
-                if let Some(selector) = &params.selector {
-                    page.locator(selector.clone())
-                        .first()
-                        .with_timeout(timeout)
-                        .wait_for(ElementState::Visible)
-                        .await?;
-                }
-                Ok("Waited".to_string())
-            })
-            .await,
+            self.report(&page, shown)
+                .await
+                .map(|report| format!("{summary}\n\n{report}")),
         )
         .await
     }
