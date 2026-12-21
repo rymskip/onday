@@ -1779,6 +1779,25 @@ impl Page {
             .context("bring the tab forward for input")
     }
 
+    /// Show the tab before Classic input: Safari drops input to a tab behind
+    /// another, as one a page or an extension opened leaves it, without an error.
+    async fn front_for_classic_input(&self) -> Result<()> {
+        let hidden: bool = self
+            .call_json(
+                &Frame::top(),
+                "() => document.visibilityState === 'hidden'",
+                Vec::new(),
+            )
+            .await
+            .context("read whether the tab is shown")?;
+        if hidden {
+            self.bring_to_front()
+                .await
+                .context("bring the tab forward for input")?;
+        }
+        Ok(())
+    }
+
     /// Workaround for a Firefox bug: an event synthesized at a minimized window
     /// may never be confirmed, and the input action waiting on it hangs.
     async fn restore_minimized_window(&self, context: &BrowsingContextId) -> Result<()> {
@@ -1841,6 +1860,7 @@ impl Page {
                     .await?
             }
             PageTarget::Classic(_) => {
+                self.front_for_classic_input().await?;
                 let frame = origin.frame();
                 let element = match origin {
                     PointerOrigin::Viewport => None,
@@ -2083,6 +2103,12 @@ impl Page {
                     .await
             }
             PageTarget::Classic(_) => {
+                if actions
+                    .iter()
+                    .any(|action| matches!(action, KeyAction::KeyDown { .. }))
+                {
+                    self.front_for_classic_input().await?;
+                }
                 self.in_classic_frame(frame, || async {
                     let mut chain = self.driver().action_chain();
                     for action in actions {
@@ -2405,6 +2431,9 @@ impl Page {
                 }
             }
             PageTarget::Classic(_) => {
+                // Forgotten, so that the driver is told to switch, which shows the
+                // tab, even when it is already the one commands go to.
+                *self.context.session.classic_window.lock().await = None;
                 let window = self.classic_window().await?;
                 drop(window);
             }

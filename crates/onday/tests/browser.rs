@@ -520,10 +520,14 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         "the pad saw {stroke:?} for a three-point stroke"
     );
     // A page reaches its sibling tabs through its own context.
+    // Extensions open tabs of their own in Safari, so the page may not be alone.
+    let before = page.context().pages().await?.len();
     let sibling = page.context().new_page().await?;
     let open = page.context().pages().await?;
     ensure!(
-        open.len() == 2 && open.contains(&page) && open.contains(&sibling),
+        open.len().checked_sub(before) == Some(1)
+            && open.contains(&page)
+            && open.contains(&sibling),
         "a tab opened from the page's context is not listed beside it"
     );
     // Each tab takes a virtual authenticator of its own.
@@ -1549,6 +1553,54 @@ async fn firefox_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
 #[ignore = "needs WebKit's minidriver; run with --ignored"]
 async fn webkit_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
     click_in_a_tab_behind(Engine::Webkit).await
+}
+
+/// A tab the page opens comes to the front without onday choosing it, and
+/// clicks and keys still reach the page behind it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_reaches_a_page_behind_its_popup() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    let reached = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        page.goto(&base, WaitUntil::Load).await?;
+        page.evaluate::<bool>(
+            "(() => { document.body.insertAdjacentHTML('afterbegin', \
+             '<button id=opens>Open</button><input id=typed>'); \
+             document.getElementById('opens').onclick = () => window.open('/touch'); return true; })()",
+        )
+        .await?;
+        let popup = async || -> Result<()> {
+            page.locator("#opens").click().await?;
+            page.wait_for_function(
+                "document.visibilityState === 'hidden'",
+                Duration::from_secs(5),
+            )
+            .await
+            .context("the popup did not come to the front")
+        };
+        popup().await?;
+        page.get_by_test_id("increment").click().await?;
+        popup().await?;
+        page.evaluate::<bool>("(document.getElementById('typed').focus(), true)")
+            .await?;
+        page.keyboard().type_text("ab").await?;
+        expect(&page.locator("#typed")).to_have_value("ab").await?;
+        expect(&page.get_by_test_id("count"))
+            .to_have_text("1")
+            .await
+    }
+    .await;
+    let closed = browser.close().await;
+    reached?;
+    closed
 }
 
 #[tokio::test(flavor = "multi_thread")]
