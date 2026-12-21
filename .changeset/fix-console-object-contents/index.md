@@ -10,3 +10,6 @@ In commit order.
 | 2026-12-21 04:27 | a3dd1c9 | [fix(events): settle a fetch that ends with its document](2026-12-21-0427-fetch-ends-with-document.md) | a69792b (2026-11-24) |
 | 2026-12-21 04:35 | 63a2690 | [feat(wait)!: end a wait once the page has settled without its target](2026-12-21-0435-settled-wait.md) | e8050d3 (2026-09-12) |
 | 2026-12-21 04:35 | efbfc5e | ci: run the MCP server's tool tests on Chrome and Firefox | |
+| 2026-12-21 06:22 | 073b914 | [fix(input): bring a Safari tab forward before clicks and keys](2026-12-21-0622-safari-tab-forward.md) | e8050d3 (2026-09-12) |
+| 2026-12-21 06:22 | 33c29fb | [fix(wait): allow for requests Safari hides, and end when a browser hangs](2026-12-21-0622-wait-safari-and-hangs.md) | 63a2690 (2026-12-21), e8050d3 (2026-09-12) |
+| 2026-12-21 06:22 | 2dab4ec | [fix(mcp): keep the current tab when others open or close](2026-12-21-0622-current-tab.md) | e8050d3 (2026-09-12) |
