@@ -139,6 +139,10 @@ The tools follow playwright-mcp's names, plus:
   over, and the other session keeps its original. That session must not be open in
   another process.
 - `browser_route` and `browser_unroute` intercept requests.
+- `browser_mouse_wheel` scrolls by `delta_x` and `delta_y`. With a `ref` or `selector`
+  the pointer goes over that element first, so the scroller under it moves.
+- `browser_tap` taps an element with one finger, in Chromium and Firefox. WebKit and
+  Safari take no touch input from their drivers, and the tool says so.
 - `browser_status` reports the session and the browser's health, without waiting on
   the browser.
 

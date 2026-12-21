@@ -1116,6 +1116,7 @@
     // the point: the dragged element often stays under the cursor.
     const GUARDED = {
         hover: new Set(['mousemove']),
+        tap: new Set(['pointerdown', 'pointerup', 'touchstart', 'touchend', 'touchcancel']),
         mouse: new Set(['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'click', 'auxclick', 'dblclick', 'contextmenu']),
     };
 
@@ -1138,7 +1139,7 @@
         if (kind === 'drag') return 'done';
         if (!window.__ondayHitGuardInstalled) {
             const forward = (event) => { if (window.__ondayHitGuard) window.__ondayHitGuard.listener(event); };
-            for (const type of new Set([...GUARDED.hover, ...GUARDED.mouse])) {
+            for (const type of new Set([...GUARDED.hover, ...GUARDED.tap, ...GUARDED.mouse])) {
                 window.addEventListener(type, forward, { capture: true, passive: false });
             }
             window.__ondayHitGuardInstalled = true;
@@ -1147,8 +1148,10 @@
         const guard = { result: undefined, listener: null };
         guard.listener = (event) => {
             if (!events.has(event.type) || !event.isTrusted) return;
-            if (guard.result === undefined) guard.result = hitsField({ x: event.clientX, y: event.clientY }, element, followLabel);
-            if (guard.result !== 'done') {
+            // A touch event holds its point in `touches`, which a lifted finger leaves empty.
+            const point = event.touches ? event.touches[0] : event;
+            if (guard.result === undefined && point) guard.result = hitsField({ x: point.clientX, y: point.clientY }, element, followLabel);
+            if (guard.result !== undefined && guard.result !== 'done') {
                 event.preventDefault();
                 event.stopPropagation();
                 event.stopImmediatePropagation();

@@ -215,10 +215,17 @@ pub enum SourceActions {
 #[derive(Debug, Serialize)]
 pub struct PointerParameters {
     #[serde(rename = "pointerType")]
-    pub pointer_type: &'static str,
+    pub pointer_type: PointerKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerKind {
+    Mouse,
+    Touch,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum PointerAction {
     #[serde(rename = "pointerMove")]

@@ -19,6 +19,16 @@ use tokio::net::{TcpListener, TcpStream};
 const PLAIN: &str = "<!doctype html><title>Plain</title><h1>Plain page</h1>\
     <script>console.log('plain page loaded')</script>";
 
+/// Two scrollers, one of each direction, and a button that says what clicked it.
+const POINTER: &str = "<!doctype html><title>Pointer</title><style>\
+    .scroller { width: 200px; height: 100px; overflow: auto }\
+    .inside { width: 1000px; height: 1000px }</style>\
+    <button id=tapped>Not tapped</button>\
+    <div id=over class=scroller><div class=inside></div></div>\
+    <div id=other class=scroller><div class=inside></div></div>\
+    <script>tapped.addEventListener('pointerup', (event) => {\
+    tapped.textContent = 'By ' + event.pointerType })</script>";
+
 /// Serve the fixture pages; answers the server's origin.
 async fn serve() -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -50,6 +60,7 @@ async fn answer(mut stream: TcpStream) -> Result<()> {
     let head = String::from_utf8_lossy(&request);
     let (status, kind, body) = match head.split_whitespace().nth(1) {
         Some("/plain") => ("200 OK", "text/html; charset=utf-8", PLAIN),
+        Some("/pointer") => ("200 OK", "text/html; charset=utf-8", POINTER),
         _ => ("404 Not Found", "text/plain", "missing"),
     };
     let response = format!(
@@ -91,10 +102,14 @@ impl Server {
         ));
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_onday_mcp"));
         command
-            .args(["--session", "tools", "--engine", engine, "--headless"])
+            .args(["--session", "tools", "--engine", engine])
             .arg("--no-sandbox")
             .arg("--output-dir")
             .arg(&output);
+        // MiniBrowser on macOS always opens a window.
+        if !(engine == "webkit" && cfg!(target_os = "macos")) {
+            command.arg("--headless");
+        }
         let client =
             ().serve(TokioChildProcess::new(command).context("spawn onday_mcp")?)
                 .await
@@ -202,4 +217,86 @@ async fn a_session_outlives_its_directory() -> Result<()> {
     let stopped = server.stop().await;
     outcome?;
     stopped
+}
+
+/// Wait until the page's `#over` and `#other` are scrolled as `expected`.
+async fn scrolled(server: &Server, expected: &str) -> Result<()> {
+    let holds = onday::poll_until(
+        || async {
+            let positions = serde_json::json!({ "function":
+                "[over.scrollLeft, over.scrollTop, other.scrollLeft, other.scrollTop].map(Boolean).join()" });
+            match server.call("browser_evaluate", positions).await {
+                Ok(answer) => answer.text.contains(expected),
+                Err(_) => false,
+            }
+        },
+        std::time::Duration::from_secs(5),
+        onday::Backoff::FAST,
+    )
+    .await;
+    ensure!(holds, "the page never scrolled to {expected}");
+    Ok(())
+}
+
+async fn scroll_and_tap(server: &Server, base: &str, touch: bool) -> Result<()> {
+    let page = serde_json::json!({ "url": format!("{base}/pointer") });
+    server.call("browser_navigate", page).await?.ok()?;
+
+    let still = server
+        .call(
+            "browser_mouse_wheel",
+            serde_json::json!({ "selector": "#over" }),
+        )
+        .await?;
+    ensure!(
+        still.failed && still.text.contains("delta_x or delta_y"),
+        "a wheel turned by nothing: {still:?}"
+    );
+    let down = serde_json::json!({ "delta_y": 120, "selector": "#over" });
+    server.call("browser_mouse_wheel", down).await?.ok()?;
+    scrolled(server, "false,true,false,false").await?;
+    // Without a target the pointer is still over the first scroller.
+    let right = serde_json::json!({ "delta_x": 120 });
+    server.call("browser_mouse_wheel", right).await?.ok()?;
+    scrolled(server, "true,true,false,false").await?;
+
+    let tap = serde_json::json!({ "selector": "#tapped" });
+    let tapped = server.call("browser_tap", tap).await?;
+    if touch {
+        let report = tapped.ok()?;
+        ensure!(report.contains("By touch"), "after a tap: {report}");
+    } else {
+        ensure!(
+            tapped.failed && tapped.text.contains("has no touch input"),
+            "a tap without touch input: {tapped:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn scrolls_and_taps(engine: &str, touch: bool) -> Result<()> {
+    let base = serve().await?;
+    let server = Server::start("pointer", engine).await?;
+    let outcome = scroll_and_tap(&server, &base, touch).await;
+    let stopped = server.stop().await;
+    outcome?;
+    stopped
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_scrolls_and_taps() -> Result<()> {
+    scrolls_and_taps("chromium", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_scrolls_and_taps() -> Result<()> {
+    scrolls_and_taps("firefox", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_scrolls_and_refuses_a_tap() -> Result<()> {
+    scrolls_and_taps("webkit", false).await
 }

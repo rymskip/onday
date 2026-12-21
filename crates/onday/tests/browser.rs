@@ -35,6 +35,7 @@ const LOCKED: &str = include_str!("fixture/locked.html");
 const LOCKED_SHELL: &str = include_str!("fixture/locked-shell.html");
 const LOCKED_SHELL_FRAME: &str = include_str!("fixture/locked-shell-frame.html");
 const RESTART_FRAME: &str = include_str!("fixture/restart-frame.html");
+const TOUCH: &str = include_str!("fixture/touch.html");
 const CARDS: &str = include_str!("fixture/cards.html");
 const CARD_FRAME: &str = include_str!("fixture/card-frame.html");
 
@@ -133,6 +134,11 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                     RESTART_FRAME.to_string(),
                 ),
                 "/second" | "/slow-page" => ("200 OK", "text/html; charset=utf-8", SECOND.to_string()),
+                "/touch" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    TOUCH.replace("__TOUCH_ORIGIN__", &remote_origin),
+                ),
                 "/frame" => ("200 OK", "text/html; charset=utf-8", FRAME.to_string()),
                 "/shot" => ("200 OK", "text/html; charset=utf-8", SHOT.to_string()),
                 "/tall" => ("200 OK", "text/html; charset=utf-8", TALL.to_string()),
@@ -576,6 +582,19 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         page_scroll_after == page_scroll,
         "the wheel over the scroller moved the page from {page_scroll} to {page_scroll_after}"
     );
+    // Without a point of its own the wheel turns where the mouse was last moved.
+    let scrolled: i64 = page
+        .evaluate("(() => { const box = document.getElementById('scroller'); box.scrollTop = 0; return box.scrollTop; })()")
+        .await?;
+    ensure!(scrolled == 0, "the scroller did not go back to its top");
+    page.locator("#scroller").hover().await?;
+    page.mouse().wheel(0, 120).await?;
+    page.wait_for_function(
+        "document.getElementById('scroller').scrollTop > 0",
+        Duration::from_secs(5),
+    )
+    .await
+    .context("the wheel did not turn over the hovered scroller")?;
     typing(&page).await?;
 
     // Snapshot refs.
@@ -943,6 +962,51 @@ async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> 
         .await
         .context("the page never went idle after its fetch answered")?;
     Ok(())
+}
+
+/// A tap reaches the element as touch input and activates it, in the page and
+/// in frames of either origin; a session without touch refuses.
+async fn taps(page: &Page, base: &str, touch: bool) -> Result<()> {
+    page.goto(&format!("{base}/touch"), WaitUntil::Load).await?;
+    if !touch {
+        let refused = page
+            .locator("#target")
+            .tap()
+            .await
+            .err()
+            .context("a session without touch input tapped")?;
+        ensure!(
+            format!("{refused:#}").contains("has no touch input"),
+            "unexpected refusal of a tap: {refused:#}"
+        );
+        return Ok(());
+    }
+    for prefix in ["", "iframe[title=Same] >> ", "iframe[title=Remote] >> "] {
+        let tapped = async {
+            page.locator(format!("{prefix}#target")).tap().await?;
+            expect(&page.locator(format!("{prefix}#log")))
+                .to_have_text("pointerdown:touch touchstart pointerup:touch touchend click")
+                .await
+        }
+        .await;
+        tapped.with_context(|| format!("tap {prefix}#target"))?;
+    }
+    let target = page.locator("#second").bounding_box().await?;
+    page.touchscreen()
+        .tap(
+            target.left.saturating_add(target.width / 2),
+            target.top.saturating_add(target.height / 2),
+        )
+        .await?;
+    expect(&page.locator("#second"))
+        .to_have_text("clicked")
+        .await?;
+    // Something lying over the target would take the touch, so the tap waits
+    // until the page has removed it.
+    page.locator("#covered").tap().await?;
+    expect(&page.locator("#covered"))
+        .to_have_text("clicked")
+        .await
 }
 
 /// `goto` settles on wherever a redirect lands, not on the URL it was given.
@@ -2301,4 +2365,41 @@ async fn webkit_keeps_host_cookies_over_bidi() -> Result<()> {
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_keeps_host_cookies_over_classic() -> Result<()> {
     host_cookies_stay_on_their_host(Engine::Safari).await
+}
+
+async fn tap_everywhere(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let tapped = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        taps(&page, &base, browser.coverage().touch).await
+    }
+    .await;
+    let closed = browser.close().await;
+    tapped?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_taps_over_bidi() -> Result<()> {
+    tap_everywhere(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_taps_over_bidi() -> Result<()> {
+    tap_everywhere(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_refuses_a_tap() -> Result<()> {
+    tap_everywhere(Engine::Webkit).await
 }

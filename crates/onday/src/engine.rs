@@ -62,6 +62,15 @@ impl Engine {
         }
     }
 
+    /// Whether touch input stays in the process it is sent to, so a touch on a
+    /// frame from another site has to be sent to that frame, as in Firefox.
+    pub(crate) fn keeps_touch_in_its_process(self) -> bool {
+        match self {
+            Engine::Firefox => true,
+            Engine::Chromium | Engine::Webkit | Engine::Safari => false,
+        }
+    }
+
     /// Whether the browser starts a navigation a document asks for while it is
     /// still loading only after that document's load, as WebKit's navigation
     /// scheduler does, rather than at once.

@@ -42,8 +42,8 @@ use crate::navigation::NavigationWatch;
 use crate::poll::{Backoff, poll_until};
 use crate::proto::{
     CallFunction, CallResult, CaptureScreenshot, CdpMethod, GetCdpSession, KeyAction, LocalValue,
-    PerformActions, PointerAction, PointerParameters, RemoteValue, ScreenshotClip, SendCdpCommand,
-    SetFiles, SharedRef, SourceActions, WheelAction,
+    PerformActions, PointerAction, PointerKind, PointerParameters, RemoteValue, ScreenshotClip,
+    SendCdpCommand, SetFiles, SharedRef, SourceActions, WheelAction,
 };
 use crate::route::RouteHandler;
 use crate::shot::{PixelEdges, crop};
@@ -114,6 +114,17 @@ impl PointerOrigin<'_> {
         match self {
             PointerOrigin::Viewport => Frame::top(),
             PointerOrigin::Element(anchor) => anchor.element.frame.clone(),
+        }
+    }
+
+    /// `actions`, measured from this origin, in the top-level viewport.
+    fn to_top_level(self, actions: Vec<PointerAction>) -> Result<Vec<PointerAction>> {
+        match self {
+            PointerOrigin::Viewport => Ok(actions),
+            PointerOrigin::Element(anchor) => actions
+                .into_iter()
+                .map(|action| to_top_level(action, anchor))
+                .collect(),
         }
     }
 }
@@ -388,12 +399,20 @@ pub(crate) struct PageInner {
     /// Whether the driver answers `goog:cdp` commands, learned on first use.
     devtools: OnceLock<bool>,
     timeout: Mutex<Duration>,
+    /// Where the mouse was last moved, in the top-level viewport.
+    mouse: Mutex<(i64, i64)>,
     closed: AtomicBool,
     /// The task draining the page's capture to live receivers (see [`Page::pump_capture`]).
     pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PageInner {
+    fn lock_mouse(&self) -> std::sync::MutexGuard<'_, (i64, i64)> {
+        self.mouse
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn lock_pump(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
         self.pump
             .lock()
@@ -471,6 +490,7 @@ impl Page {
                 sandboxes: Mutex::new(HashMap::new()),
                 devtools: OnceLock::new(),
                 timeout: Mutex::new(DEFAULT_TIMEOUT),
+                mouse: Mutex::new((0, 0)),
                 closed: AtomicBool::new(false),
                 pump: Mutex::new(None),
             }),
@@ -1697,6 +1717,10 @@ impl Page {
         Mouse { page: self }
     }
 
+    pub fn touchscreen(&self) -> Touchscreen<'_> {
+        Touchscreen { page: self }
+    }
+
     /// Dispatch input over BiDi. A dialog opened by the input blocks the command
     /// until it is answered, so a dialog appearing also counts as completion.
     async fn perform(
@@ -1786,7 +1810,7 @@ impl Page {
         Ok(())
     }
 
-    /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level
+    /// Mouse input measured from `origin`. Over BiDi it is sent to the top-level
     /// context, which every engine hit-tests into any frame (Firefox through its
     /// window-level mouse events); Classic sends it to the anchor's frame.
     pub(crate) async fn pointer(
@@ -1794,25 +1818,23 @@ impl Page {
         origin: PointerOrigin<'_>,
         actions: Vec<PointerAction>,
     ) -> Result<()> {
+        let landed = origin
+            .to_top_level(actions.clone())?
+            .into_iter()
+            .rev()
+            .find_map(|action| match action {
+                PointerAction::Move {
+                    horizontal,
+                    vertical,
+                    ..
+                } => Some((horizontal, vertical)),
+                PointerAction::Down { .. } | PointerAction::Up { .. } => None,
+            });
         match &self.inner.target {
             PageTarget::Bidi(_) => {
-                let actions = match origin {
-                    PointerOrigin::Viewport => actions,
-                    PointerOrigin::Element(anchor) => actions
-                        .into_iter()
-                        .map(|action| to_top_level(action, anchor))
-                        .collect::<Result<_>>()?,
-                };
-                self.front_for_window_input().await?;
-                let source = SourceActions::Pointer {
-                    id: "onday-mouse".to_string(),
-                    parameters: PointerParameters {
-                        pointer_type: "mouse",
-                    },
-                    actions,
-                };
-                self.perform(&self.frame_context(&Frame::top()).await?, source, "pointer")
-                    .await
+                let actions = origin.to_top_level(actions)?;
+                self.bidi_pointer(&Frame::top(), PointerKind::Mouse, actions)
+                    .await?
             }
             PageTarget::Classic(_) => {
                 let frame = origin.frame();
@@ -1823,9 +1845,59 @@ impl Page {
                     }
                 };
                 self.in_classic_frame(&frame, || self.classic_pointer(element, actions))
-                    .await
+                    .await?
             }
         }
+        if let Some(landed) = landed {
+            *self.inner.lock_mouse() = landed;
+        }
+        Ok(())
+    }
+
+    /// Pointer input in `frame`'s own viewport.
+    async fn bidi_pointer(
+        &self,
+        frame: &Frame,
+        kind: PointerKind,
+        actions: Vec<PointerAction>,
+    ) -> Result<()> {
+        self.front_for_window_input().await?;
+        let id = match kind {
+            PointerKind::Mouse => "onday-mouse",
+            PointerKind::Touch => "onday-touch",
+        };
+        let source = SourceActions::Pointer {
+            id: id.to_string(),
+            parameters: PointerParameters { pointer_type: kind },
+            actions,
+        };
+        self.perform(&self.frame_context(frame).await?, source, "pointer")
+            .await
+    }
+
+    /// Touch `point` with one finger and lift it again.
+    pub(crate) async fn tap_at(&self, point: ClickPoint<'_>) -> Result<()> {
+        ensure!(
+            self.context.session.coverage.touch,
+            "{} over {} has no touch input",
+            self.context.browser.engine,
+            self.protocol()
+        );
+        let actions = vec![
+            PointerAction::Move {
+                horizontal: point.horizontal,
+                vertical: point.vertical,
+                origin: "viewport",
+            },
+            PointerAction::Down { button: 0 },
+            PointerAction::Up { button: 0 },
+        ];
+        let (frame, actions) = if self.context.browser.engine.keeps_touch_in_its_process() {
+            (point.origin.frame(), actions)
+        } else {
+            (Frame::top(), point.origin.to_top_level(actions)?)
+        };
+        self.bidi_pointer(&frame, PointerKind::Touch, actions).await
     }
 
     /// The element a Classic move is offset from, and its in-view centre: the
@@ -2814,8 +2886,13 @@ impl Mouse<'_> {
         self.page.pointer(PointerOrigin::Viewport, actions).await
     }
 
+    /// Turn the wheel where the mouse was last moved, or at the viewport's top
+    /// left corner before it was.
     pub async fn wheel(&self, delta_x: i64, delta_y: i64) -> Result<()> {
-        self.page.wheel(0, 0, delta_x, delta_y).await
+        let (horizontal, vertical) = *self.page.inner.lock_mouse();
+        self.page
+            .wheel(horizontal, vertical, delta_x, delta_y)
+            .await
     }
 
     /// Turn the wheel with the pointer at a viewport point: where the pointer
@@ -2829,6 +2906,27 @@ impl Mouse<'_> {
     ) -> Result<()> {
         self.page
             .wheel(horizontal, vertical, delta_x, delta_y)
+            .await
+    }
+}
+
+/// Touch input in viewport coordinates, where
+/// [`Coverage::touch`](crate::Coverage::touch) allows it.
+pub struct Touchscreen<'a> {
+    page: &'a Page,
+}
+
+impl Touchscreen<'_> {
+    /// Tap a point of the page. In Firefox a point over a frame from another
+    /// site reaches nothing: tap an element of the frame with
+    /// [`Locator::tap`](crate::Locator::tap) instead.
+    pub async fn tap(&self, horizontal: i64, vertical: i64) -> Result<()> {
+        self.page
+            .tap_at(ClickPoint {
+                origin: PointerOrigin::Viewport,
+                horizontal,
+                vertical,
+            })
             .await
     }
 }

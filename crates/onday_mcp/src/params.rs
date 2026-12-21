@@ -99,6 +99,18 @@ pub struct TargetOnlyParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct WheelParams {
+    #[schemars(description = "Pixels to scroll right; negative scrolls left (default 0)")]
+    #[serde(default)]
+    pub delta_x: i64,
+    #[schemars(description = "Pixels to scroll down; negative scrolls up (default 0)")]
+    #[serde(default)]
+    pub delta_y: i64,
+    #[serde(flatten)]
+    pub target: TargetParams,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TypeParams {
     #[serde(flatten)]
     pub target: TargetParams,

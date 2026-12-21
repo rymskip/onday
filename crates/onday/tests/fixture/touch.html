@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Touch</title>
+  <style>
+    body { margin: 0; font: 16px sans-serif; }
+    button { display: block; width: 160px; height: 40px; margin: 8px; }
+    #stack { position: relative; width: 176px; height: 56px; }
+    #cover { position: absolute; inset: 0; background: #fc0; }
+  </style>
+</head>
+<body>
+  <button id="target">Tap me</button>
+  <p id="log"></p>
+  <button id="second" onclick="this.textContent = 'clicked'">Second</button>
+  <div id="stack">
+    <button id="covered" onclick="this.textContent = 'clicked'">Covered</button>
+    <div id="cover"></div>
+  </div>
+  <script>
+    const seen = [];
+    const target = document.getElementById('target');
+    for (const type of ['pointerdown', 'touchstart', 'pointerup', 'touchend', 'click']) {
+      target.addEventListener(type, (event) => {
+        seen.push(type.startsWith('pointer') ? type + ':' + event.pointerType : type);
+        document.getElementById('log').textContent = seen.join(' ');
+      });
+    }
+    setTimeout(() => document.getElementById('cover').remove(), 1500);
+    if (window === window.top) {
+      for (const [title, origin] of [['Same', ''], ['Remote', '__TOUCH_ORIGIN__']]) {
+        const frame = document.createElement('iframe');
+        frame.title = title;
+        frame.src = origin + '/touch';
+        frame.style.cssText = 'margin: 12px; border: 3px solid #999; padding: 6px; width: 300px; height: 160px';
+        if (title === 'Same') frame.style.transform = 'scale(0.8)';
+        document.body.appendChild(frame);
+      }
+    }
+  </script>
+</body>
+</html>

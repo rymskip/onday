@@ -132,6 +132,15 @@ impl Aim {
             top: self.top,
         })
     }
+
+    fn point(&self) -> ClickPoint<'_> {
+        let (horizontal, vertical) = self.local;
+        ClickPoint {
+            origin: self.origin(),
+            horizontal,
+            vertical,
+        }
+    }
 }
 
 /// Why an element is not actionable yet.
@@ -176,6 +185,7 @@ const RETRY_WAITS: [Duration; 5] = [
 #[derive(Debug, Clone, Copy)]
 enum Guard {
     Hover,
+    Tap,
     Mouse,
     /// Only the aimed point is checked: the dragged element often stays under
     /// the cursor through the drop.
@@ -186,6 +196,7 @@ impl Guard {
     fn kind(self) -> &'static str {
         match self {
             Self::Hover => "hover",
+            Self::Tap => "tap",
             Self::Mouse => "mouse",
             Self::Drop => "drag",
         }
@@ -202,6 +213,29 @@ struct Pointer {
     /// Whether a hit on the label bound to the target counts: onday's typing
     /// click only, with no Playwright counterpart.
     follow_label: bool,
+}
+
+/// What a pointer action does once it is aimed.
+#[derive(Debug, Clone)]
+enum Gesture {
+    Click {
+        button: MouseButton,
+        count: u32,
+        /// Key values held down around the click.
+        modifiers: Vec<String>,
+    },
+    Hover,
+    Tap,
+}
+
+impl Gesture {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Hover => "hover",
+            Self::Tap => "tap",
+        }
+    }
 }
 
 /// Why a pointer action's attempts were abandoned, each reason once and in
@@ -710,8 +744,6 @@ impl Locator {
     }
 
     pub async fn click_with(&self, options: ClickOptions) -> Result<()> {
-        let timeout = self.timeout(options.timeout);
-        let started = Instant::now();
         let modifiers = options
             .modifiers
             .iter()
@@ -723,59 +755,72 @@ impl Locator {
             guard: Guard::Mouse,
             follow_label: false,
         };
-        let mut last = AttemptLog::default();
-        for retry in 0.. {
-            self.before_attempt("click", retry, started, timeout, &last)
-                .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
-                Attempt::Aimed(aim) => aim,
-                Attempt::Retry(why) => {
-                    last.record(why);
-                    continue;
-                }
-            };
-            let (horizontal, vertical) = aim.local;
-            let clicked = self
-                .page
-                .click_at(
-                    ClickPoint {
-                        origin: aim.origin(),
-                        horizontal,
-                        vertical,
-                    },
-                    options.button,
-                    options.click_count.max(1),
-                    &modifiers,
-                )
-                .await;
-            let missed = self.lift_guard(&aim, pointer).await;
-            if let Err(failure) = &clicked
-                && is_target_replaced(failure)
-            {
-                last.record(format!("{failure:#}"));
-                continue;
-            }
-            clicked.with_context(|| format!("click {}", self.selector))?;
-            match missed {
-                None => return Ok(()),
-                Some(why) => last.record(why),
-            }
-        }
-        bail!("click {}: {last}", self.selector)
+        let gesture = Gesture::Click {
+            button: options.button,
+            count: options.click_count.max(1),
+            modifiers,
+        };
+        self.retry_pointer(&gesture, self.timeout(options.timeout), pointer)
+            .await
     }
 
     pub async fn hover(&self) -> Result<()> {
-        let timeout = self.timeout(None);
-        let started = Instant::now();
         let pointer = Pointer {
             enabled: false,
             force: false,
             guard: Guard::Hover,
             follow_label: false,
         };
+        self.retry_pointer(&Gesture::Hover, self.timeout(None), pointer)
+            .await
+    }
+
+    /// Tap the element with one finger, where
+    /// [`Coverage::touch`](crate::Coverage::touch) allows it.
+    pub async fn tap(&self) -> Result<()> {
+        let pointer = Pointer {
+            enabled: true,
+            force: false,
+            guard: Guard::Tap,
+            follow_label: false,
+        };
+        self.retry_pointer(&Gesture::Tap, self.timeout(None), pointer)
+            .await
+    }
+
+    async fn perform(&self, gesture: &Gesture, aim: &Aim) -> Result<()> {
+        match gesture {
+            Gesture::Click {
+                button,
+                count,
+                modifiers,
+            } => {
+                self.page
+                    .click_at(aim.point(), *button, *count, modifiers)
+                    .await
+            }
+            Gesture::Hover => {
+                self.page
+                    .pointer(aim.origin(), vec![pointer_move(aim.local)])
+                    .await
+            }
+            Gesture::Tap => self.page.tap_at(aim.point()).await,
+        }
+    }
+
+    /// Aim and perform `gesture` until it lands on the target, as Playwright's
+    /// `_retryPointerAction` does.
+    async fn retry_pointer(
+        &self,
+        gesture: &Gesture,
+        timeout: Duration,
+        pointer: Pointer,
+    ) -> Result<()> {
+        let action = gesture.name();
+        let started = Instant::now();
         let mut last = AttemptLog::default();
         for retry in 0.. {
-            self.before_attempt("hover", retry, started, timeout, &last)
+            self.before_attempt(action, retry, started, timeout, &last)
                 .await?;
             let aim = match self.aim_pointer(pointer, retry).await? {
                 Attempt::Aimed(aim) => aim,
@@ -784,25 +829,21 @@ impl Locator {
                     continue;
                 }
             };
-            let (horizontal, vertical) = aim.local;
-            let moved = self
-                .page
-                .pointer(aim.origin(), vec![pointer_move((horizontal, vertical))])
-                .await;
+            let performed = self.perform(gesture, &aim).await;
             let missed = self.lift_guard(&aim, pointer).await;
-            if let Err(failure) = &moved
+            if let Err(failure) = &performed
                 && is_target_replaced(failure)
             {
                 last.record(format!("{failure:#}"));
                 continue;
             }
-            moved.with_context(|| format!("hover {}", self.selector))?;
+            performed.with_context(|| format!("{action} {}", self.selector))?;
             match missed {
                 None => return Ok(()),
                 Some(why) => last.record(why),
             }
         }
-        bail!("hover {}: {last}", self.selector)
+        bail!("{action} {}: {last}", self.selector)
     }
 
     /// Replace the element's value with `text`, typing it as key events.
@@ -882,19 +923,9 @@ impl Locator {
             };
             let before = self.typing_state(timeout).await?;
             before.ensure_typable(&self.selector)?;
-            let (horizontal, vertical) = aim.local;
             let clicked = self
                 .page
-                .click_at(
-                    ClickPoint {
-                        origin: aim.origin(),
-                        horizontal,
-                        vertical,
-                    },
-                    MouseButton::Left,
-                    1,
-                    &[],
-                )
+                .click_at(aim.point(), MouseButton::Left, 1, &[])
                 .await;
             let missed = self.lift_guard(&aim, pointer).await;
             clicked.with_context(|| format!("pointer click on {}", self.selector))?;

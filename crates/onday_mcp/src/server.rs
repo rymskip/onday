@@ -28,7 +28,7 @@ use crate::params::{
     FieldKind, FillFormParams, LaunchParams, NavigateParams, NetworkParams, PressKeyParams,
     ResizeParams, RouteKind, RouteParams, ScreenshotParams, SelectParams, SnapshotParams,
     TabAction, TabsParams, TargetOnlyParams, TargetParams, TypeParams, UnrouteParams, UploadParams,
-    WaitParams,
+    WaitParams, WheelParams,
 };
 use crate::session::{Session, SessionDir};
 use crate::tabs::{Tabs, line};
@@ -633,6 +633,53 @@ impl OndayServer {
             self.act(|page| async move {
                 Self::locate(&page, &params.target)?.hover().await?;
                 Ok(format!("Hovered {}", describe(&params.target)))
+            })
+            .await,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "browser_tap",
+        description = "Tap an element with one finger, as on a touch screen, once it is actionable (Chromium and Firefox)."
+    )]
+    async fn browser_tap(
+        &self,
+        Parameters(params): Parameters<TargetOnlyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.reply(
+            self.act(|page| async move {
+                Self::locate(&page, &params.target)?.tap().await?;
+                Ok(format!("Tapped {}", describe(&params.target)))
+            })
+            .await,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "browser_mouse_wheel",
+        description = "Turn the mouse wheel to scroll, vertically or horizontally. The scroller under the pointer moves: with a ref or selector the pointer goes over that element first, otherwise it stays where the last tool left it."
+    )]
+    async fn browser_mouse_wheel(
+        &self,
+        Parameters(params): Parameters<WheelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.reply(
+            self.act(|page| async move {
+                let (delta_x, delta_y) = (params.delta_x, params.delta_y);
+                if (delta_x, delta_y) == (0, 0) {
+                    bail!("pass delta_x or delta_y: a wheel turned by nothing scrolls nothing");
+                }
+                let over = match (&params.target.reference, &params.target.selector) {
+                    (None, None) => String::new(),
+                    _ => {
+                        Self::locate(&page, &params.target)?.hover().await?;
+                        format!(" over {}", describe(&params.target))
+                    }
+                };
+                page.mouse().wheel(delta_x, delta_y).await?;
+                Ok(format!("Turned the wheel by ({delta_x}, {delta_y}){over}"))
             })
             .await,
         )

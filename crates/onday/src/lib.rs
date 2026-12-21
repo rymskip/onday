@@ -60,7 +60,7 @@ pub use launch::{
 pub use locator::{
     BoundingBox, ClickOptions, ElementInfo, ElementState, Locator, StrictModeViolation,
 };
-pub use page::{Keyboard, Mouse, MouseButton, Page, ScreenshotOptions, WaitUntil};
+pub use page::{Keyboard, Mouse, MouseButton, Page, ScreenshotOptions, Touchscreen, WaitUntil};
 pub use poll::{Backoff, poll_until, poll_until_blocking, poll_until_ok, poll_until_reporting};
 pub use route::{Fulfill, InterceptedRequest, RouteAction, RouteHandler};
 pub use webauthn::{Authenticator, VirtualAuthenticatorOptions};
