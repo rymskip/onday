@@ -34,6 +34,7 @@ pub mod warm;
 pub mod webauthn;
 
 mod frame;
+mod logged;
 mod mapper;
 mod navigation;
 mod proto;

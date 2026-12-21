@@ -747,7 +747,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     // frame is the wrapper and the caller is further down the stack.
     page.evaluate::<bool>(
         "(() => { const forward = (...args) => console.warn(...args); \
-         function report() { forward('late warning'); } report(); return true; })()",
+         function report() { forward('late warning', { field: 'name', tries: [2] }); } report(); return true; })()",
     )
     .await?;
     let settled = onday::poll_until(
@@ -798,6 +798,10 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
             .iter()
             .find(|message| message.text.contains("late warning"))
             .context("the late warning is in the console")?;
+        ensure!(
+            late.text.ends_with(r#"{"field":"name","tries":[2]}"#),
+            "the warning says what the object it was given holds: {late:?}"
+        );
         // Firefox sends only the top-most frame for a console warning
         // (Bugzilla 1944136); Chromium sends the whole stack.
         let frames = if browser.engine() == Engine::Firefox {

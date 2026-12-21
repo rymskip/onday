@@ -9,6 +9,8 @@ use thirtyfour::bidi::{
     UserContextId,
 };
 
+use crate::logged::LoggedValue;
+
 // ── browsingContext ─────────────────────────────────────────────────────────
 
 /// `browsingContext.navigationStarted`. Firefox leaves out the `url` the spec
@@ -418,6 +420,9 @@ pub struct LogEntryEvent {
     pub text: Option<String>,
     pub timestamp: u64,
     pub source: LogSource,
+    /// What a `console` call was given; an uncaught error has none.
+    #[serde(default)]
+    pub args: Vec<LoggedValue>,
     #[serde(default)]
     pub stack_trace: Option<StackTrace>,
 }

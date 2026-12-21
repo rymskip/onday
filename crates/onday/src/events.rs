@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::channel::BidiChannel;
 use crate::launch::Coverage;
+use crate::logged::with_contents;
 use crate::proto::{
     BeforeRequestSentEvent, FetchErrorEvent, LogEntryEvent, NavigationStartedEvent,
     ResponseCompletedEvent, WireHeader,
@@ -629,7 +630,7 @@ impl EventHub {
                     .collect()
             })
             .unwrap_or_default();
-        let mut text = event.text.unwrap_or_default();
+        let mut text = with_contents(event.text.unwrap_or_default(), &event.args);
         if event.kind == "javascript" && !text.starts_with("Uncaught") {
             text = format!("Uncaught {text}");
         }
