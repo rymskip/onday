@@ -184,8 +184,8 @@ impl Server {
             .arg("--no-sandbox")
             .arg("--output-dir")
             .arg(&output);
-        // MiniBrowser on macOS always opens a window.
-        if !(engine == "webkit" && cfg!(target_os = "macos")) {
+        // Safari and MiniBrowser on macOS always open a window.
+        if !(matches!(engine, "webkit" | "safari") && cfg!(target_os = "macos")) {
             command.arg("--headless");
         }
         let client =
@@ -379,6 +379,12 @@ async fn webkit_scrolls_and_refuses_a_tap() -> Result<()> {
     scrolls_and_taps("webkit", false).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_scrolls_and_refuses_a_tap() -> Result<()> {
+    scrolls_and_taps("safari", false).await
+}
+
 /// Open `path`, then wait on it; answers what the wait said and how long it took.
 async fn wait_on(
     server: &Server,
@@ -393,9 +399,11 @@ async fn wait_on(
     Ok((answer, started.elapsed()))
 }
 
-async fn wait_until_settled(server: &Server, base: &str) -> Result<()> {
+/// `sees_loading` is whether the session sees the requests a page makes while it
+/// loads. Where it does not, their failure cannot end a wait.
+async fn wait_until_settled(server: &Server, base: &str, sees_loading: bool) -> Result<()> {
     // The timeout is 30 seconds, so an answer within this came early.
-    let early = Duration::from_secs(10);
+    let early = Duration::from_secs(if sees_loading { 10 } else { 20 });
 
     let (answer, took) = wait_on(
         server,
@@ -446,8 +454,29 @@ async fn wait_until_settled(server: &Server, base: &str) -> Result<()> {
     let report = answer.ok()?;
     ensure!(report.starts_with("Waited"), "an awaited error: {report}");
 
+    let still = serde_json::json!({ "url": format!("{base}/still") });
+    server.call("browser_navigate", still).await?.ok()?;
+    let fetch = serde_json::json!({ "function": "(fetch('/broken'), true)" });
+    server.call("browser_evaluate", fetch).await?.ok()?;
+    let total = serde_json::json!({ "text": "Total: 40" });
+    let answer = server.call("browser_wait_for", total.clone()).await?;
+    ensure!(
+        answer.failed && answer.text.contains("/broken answered 500"),
+        "a request that failed during the wait: {answer:?}"
+    );
+
+    let (answer, took) = wait_on(server, base, "/orders", total).await?;
+    let told = if sees_loading {
+        answer.failed && answer.text.contains("/broken answered 500")
+    } else {
+        !answer.failed && answer.text.contains("Could not load your orders")
+    };
+    ensure!(
+        told && took < early,
+        "a request made while loading failed: {answer:?} after {took:?}"
+    );
+
     for (path, reason) in [
-        ("/orders", "/broken answered 500"),
         ("/throwing", "the cart is missing"),
         ("/leaving", "http://localhost"),
     ] {
@@ -459,13 +488,30 @@ async fn wait_until_settled(server: &Server, base: &str) -> Result<()> {
         );
         ensure!(took < early, "{path} took {took:?}");
     }
+
+    // A page too busy to answer does not hold a wait past its timeout.
+    let still = serde_json::json!({ "url": format!("{base}/still") });
+    server.call("browser_navigate", still).await?.ok()?;
+    let freeze = serde_json::json!({ "function": "(setTimeout(() => {\
+        const end = Date.now() + 20000; while (Date.now() < end) {} }, 200), true)" });
+    server.call("browser_evaluate", freeze).await?.ok()?;
+    let started = Instant::now();
+    let wait = serde_json::json!({ "text": "Total: 40", "timeout": 2 });
+    let answer = server.call("browser_wait_for", wait).await?;
+    let took = started.elapsed();
+    ensure!(
+        answer.failed
+            && answer.text.contains("the browser did not answer")
+            && took < Duration::from_secs(15),
+        "a frozen page: {answer:?} after {took:?}"
+    );
     Ok(())
 }
 
-async fn waits_until_settled(engine: &str) -> Result<()> {
+async fn waits_until_settled(engine: &str, sees_loading: bool) -> Result<()> {
     let base = serve().await?;
     let server = Server::start("settled", engine).await?;
-    let outcome = wait_until_settled(&server, &base).await;
+    let outcome = wait_until_settled(&server, &base, sees_loading).await;
     let stopped = server.stop().await;
     outcome?;
     stopped
@@ -474,17 +520,23 @@ async fn waits_until_settled(engine: &str) -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Chrome; run with --ignored"]
 async fn chromium_waits_until_settled() -> Result<()> {
-    waits_until_settled("chromium").await
+    waits_until_settled("chromium", true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Firefox; run with --ignored"]
 async fn firefox_waits_until_settled() -> Result<()> {
-    waits_until_settled("firefox").await
+    waits_until_settled("firefox", true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_waits_until_settled() -> Result<()> {
-    waits_until_settled("webkit").await
+    waits_until_settled("webkit", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_waits_until_settled() -> Result<()> {
+    waits_until_settled("safari", false).await
 }

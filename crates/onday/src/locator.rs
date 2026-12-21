@@ -274,6 +274,9 @@ struct Checks {
     force: bool,
 }
 
+/// How long past its timeout a wait lets the browser answer the last question.
+const LAST_ANSWER: Duration = Duration::from_secs(5);
+
 /// Where a selector led.
 pub(crate) struct Search {
     /// The documents it was searched in, from the top one down.
@@ -1500,6 +1503,27 @@ impl Locator {
     /// Wait for the element to reach `state`.
     pub async fn wait_for(&self, state: ElementState) -> Result<()> {
         let timeout = self.timeout(None);
+        self.bounded(timeout, self.poll_for(state, timeout)).await
+    }
+
+    /// Give up on `wait`, which ends by itself at `timeout`, when a browser that
+    /// has stopped answering keeps it from doing so.
+    pub(crate) async fn bounded<Outcome>(
+        &self,
+        timeout: Duration,
+        wait: impl Future<Output = Result<Outcome>>,
+    ) -> Result<Outcome> {
+        tokio::time::timeout(timeout.saturating_add(LAST_ANSWER), wait)
+            .await
+            .with_context(|| {
+                format!(
+                    "waiting for {}: the browser did not answer within {LAST_ANSWER:?} of the {timeout:?} timeout",
+                    self.selector
+                )
+            })?
+    }
+
+    async fn poll_for(&self, state: ElementState, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         let mut gap = Backoff::FAST.start;
         loop {

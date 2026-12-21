@@ -137,6 +137,8 @@ for 1.5 seconds, it answers without an error that the target is not there and na
 closest matches. When a fetch or XHR answers 4xx or 5xx, a script throws, or the page
 moves to another origin, it fails and says which. Content a server pushes to a quiet
 page, as over a WebSocket, needs `until_settled: false`, which waits until the timeout.
+Safari hides the requests a page makes while loading, so there a page counts as settled
+only 10 seconds after its navigation began, and the failure of such a request goes unseen.
 In Rust these are `Locator::wait_for_settled` and `Locator::wait_for`.
 
 The tools follow playwright-mcp's names, plus:

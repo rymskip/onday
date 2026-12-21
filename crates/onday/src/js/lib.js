@@ -646,6 +646,9 @@
 
     // A watch nobody has read for this long belongs to a wait that is over.
     const WATCH_IDLE_MS = 5000;
+    // How long after a navigation the requests the page made while loading may
+    // still be open, where the capture came too late to see them.
+    const UNSEEN_REQUESTS_MS = 10000;
     let watch = null;
 
     function startWatch(now) {
@@ -679,6 +682,7 @@
             quietMs: Math.floor(now - watch.changed),
             complete: document.readyState === 'complete',
             origin: location.origin,
+            unseenRequests: !window.__ondayCapturedFromStart && now < UNSEEN_REQUESTS_MS,
             openRequests: window.__ondayOpenRequests ? [...window.__ondayOpenRequests.values()] : [],
         };
     }
@@ -1537,6 +1541,7 @@
     function installCapture({ console: withConsole }) {
         if (window.__ondayCapture) return false;
         window.__ondayCapture = true;
+        window.__ondayCapturedFromStart = document.readyState === 'loading' && document.scripts.length === 0;
         const restore = (key) => {
             try {
                 const parsed = JSON.parse(sessionStorage.getItem(key) || '[]');

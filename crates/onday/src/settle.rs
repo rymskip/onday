@@ -87,6 +87,9 @@ struct DocumentState {
     quiet_ms: u64,
     complete: bool,
     origin: String,
+    /// Whether requests made before the page's own capture was in place may still
+    /// be open, where the driver reports none.
+    unseen_requests: bool,
     /// Requests the page's own capture has in flight, where the driver reports none.
     open_requests: Vec<String>,
 }
@@ -169,12 +172,21 @@ impl Locator {
     /// Fails early with [`CutShort`] when a fetch or XHR answers 4xx or 5xx, when
     /// the page throws an uncaught error, or when it settles on another origin.
     ///
+    /// Classic sessions cannot see the requests a page makes while it loads, nor
+    /// how they end, so there a page is not settled until 10 seconds after its
+    /// navigation began.
+    ///
     /// Content pushed to a settled page, as over a WebSocket, is not waited for:
     /// use [`Locator::wait_for`].
     pub async fn wait_for_settled(&self) -> Result<Settled> {
+        let timeout = self.timeout(None);
+        self.bounded(timeout, self.watch_until_settled(timeout))
+            .await
+    }
+
+    async fn watch_until_settled(&self, timeout: Duration) -> Result<Settled> {
         let wanted = self.first();
         let page = self.page();
-        let timeout = self.timeout(None);
         let started = Instant::now();
         // A page that captures its own requests may still hold earlier ones,
         // which are not failures of this wait.
@@ -375,6 +387,11 @@ impl Page {
         if leaving || documents.iter().any(|document| !document.complete) {
             *busy_at = Instant::now();
             return Err("the page is still loading".to_string());
+        }
+        if !self.context.session.coverage.live_network
+            && documents.iter().any(|document| document.unseen_requests)
+        {
+            return Err("requests the page made while loading may still be in flight".to_string());
         }
         let unchanged = documents
             .iter()

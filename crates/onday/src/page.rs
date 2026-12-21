@@ -2749,7 +2749,10 @@ impl Page {
                 bail!("frame {} does not belong to a Classic page", frame.prefix)
             }
         };
-        let window = self.classic_window().await?;
+        let mut window = self.classic_window().await?;
+        // Unknown while inside a frame, so that after a call dropped there the next
+        // one switches to the window again, which also leaves the frame.
+        let shown = if path.is_empty() { None } else { window.take() };
         let mut entered = Ok(());
         for iframe in path {
             if let Err(error) = iframe.clone().enter_frame().await {
@@ -2776,6 +2779,7 @@ impl Page {
                     }
                 };
             }
+            *window = shown;
         }
         drop(window);
         result
@@ -2790,6 +2794,7 @@ impl Page {
         };
         let mut current = self.context.session.classic_window.lock().await;
         if current.as_ref() != Some(handle) {
+            *current = None;
             self.driver()
                 .switch_to_window(handle.clone())
                 .await

@@ -47,7 +47,7 @@ jobs:
         run: >-
           xvfb-run -a -s "-screen 0 1920x1080x24"
           sh -c 'fluxbox & exec cargo test -p onday --test browser -- --ignored --skip webkit_ --skip safari_'
-      - run: cargo test -p onday_mcp --test tools -- --ignored --skip webkit_
+      - run: cargo test -p onday_mcp --test tools -- --ignored --skip webkit_ --skip safari_
 
   publish:
     name: publish to crates.io
