@@ -121,6 +121,10 @@ the server leaves nothing behind in the working directory:
 - `logs/{console,network,driver,mcp}.log`
 - `screenshots/`, `downloads/`, `snapshots/`
 
+Whatever is moved or deleted from the directory while the server runs, all of it
+included, the next browser tool creates again, and the console, network and MCP logs
+carry on there. `driver.log` and the profile come back when the browser is next launched.
+
 The browser window is visible by default; `--headless` (or `ONDAY_HEADLESS`) hides it.
 
 `--session` (or `ONDAY_SESSION`) names the session; otherwise the name is generated. A
@@ -152,6 +156,7 @@ cargo test                       # unit tests
 ONDAY_CHROMIUM_EXECUTABLE=/path/to/chrome ONDAY_FIREFOX_EXECUTABLE=/path/to/firefox \
 ONDAY_WEBKIT_DRIVER=/path/to/Release/minidriver \
   cargo test -p onday --test browser -- --ignored   # real browsers, BiDi and Classic
+cargo test -p onday_mcp --test tools -- --ignored    # the MCP server's tools, same variables
 ```
 
 The `webkit_` tests need a WebKit build in the drivers directory, `ONDAY_WEBKIT_DRIVER` or WebKitGTK, and `safari_over_classic`

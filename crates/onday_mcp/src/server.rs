@@ -452,6 +452,9 @@ impl OndayServer {
             let root = self.session.root.display();
             let mut out = format!("Session: {}\nDirectory: {root}\n", self.session.id);
             match self.session.opened() {
+                Some(dir) if !dir.in_place()? => out.push_str(
+                    "The directory was moved or deleted, and its logs went with it: the next browser tool creates it again\n",
+                ),
                 Some(dir) => writeln!(
                     out,
                     "Logs: {root}/logs/{{console,network,driver,mcp}}.log\nScreenshots: {}\nLock holder pid: {}",
