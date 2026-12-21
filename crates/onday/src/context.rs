@@ -11,6 +11,7 @@ use thirtyfour::bidi::modules::browser::{
 use thirtyfour::bidi::modules::browsing_context::{CreateType, GetTree};
 
 use crate::browser::{Browser, BrowserInner, Session};
+use crate::channel::classic;
 use crate::cookie::{Cookie, SameSite};
 use crate::events::DialogPolicy;
 use crate::hooks::{self, AppHooks};
@@ -253,17 +254,10 @@ impl BrowserContext {
             }
             None => {
                 let mut current = self.inner.session.classic_window.lock().await;
-                let handle = self
-                    .inner
-                    .session
-                    .driver
-                    .new_tab()
+                let handle = classic(self.inner.session.driver.new_tab())
                     .await
                     .context("open a tab")?;
-                self.inner
-                    .session
-                    .driver
-                    .switch_to_window(handle.clone())
+                classic(self.inner.session.driver.switch_to_window(handle.clone()))
                     .await
                     .context("switch to the new tab")?;
                 *current = Some(handle.clone());
@@ -295,11 +289,7 @@ impl BrowserContext {
                     .map(|info| PageTarget::Bidi(info.context))
                     .collect()
             }
-            None => self
-                .inner
-                .session
-                .driver
-                .windows()
+            None => classic(self.inner.session.driver.windows())
                 .await
                 .context("list windows")?
                 .into_iter()
@@ -383,11 +373,7 @@ impl BrowserContext {
                     })
                     .collect())
             }
-            None => Ok(self
-                .inner
-                .session
-                .driver
-                .get_all_cookies()
+            None => Ok(classic(self.inner.session.driver.get_all_cookies())
                 .await
                 .context("read cookies")?
                 .into_iter()
@@ -436,13 +422,14 @@ impl BrowserContext {
                     .await
                     .with_context(|| format!("set cookie {}", cookie.name))?;
                 }
-                None => self
-                    .inner
-                    .session
-                    .driver
-                    .add_cookie(thirtyfour::Cookie::from(cookie.clone()))
-                    .await
-                    .with_context(|| format!("add cookie {}", cookie.name))?,
+                None => classic(
+                    self.inner
+                        .session
+                        .driver
+                        .add_cookie(thirtyfour::Cookie::from(cookie.clone())),
+                )
+                .await
+                .with_context(|| format!("add cookie {}", cookie.name))?,
             }
         }
         Ok(())
@@ -457,11 +444,7 @@ impl BrowserContext {
                 .await?;
                 Ok(())
             }
-            None => self
-                .inner
-                .session
-                .driver
-                .delete_all_cookies()
+            None => classic(self.inner.session.driver.delete_all_cookies())
                 .await
                 .context("delete cookies"),
         }

@@ -1,0 +1,22 @@
+<!doctype html>
+<title>Freeze</title>
+<button id="press">Press</button>
+<input id="name" aria-label="Name" />
+<button id="stall">Stall</button>
+<output id="presses">0</output>
+<script>
+  const hold = (milliseconds) => {
+    const end = Date.now() + milliseconds;
+    while (Date.now() < end) {}
+  };
+  const presses = document.querySelector("#presses");
+  document.querySelector("#press").addEventListener("click", () => {
+    presses.textContent = String(Number(presses.textContent) + 1);
+  });
+  document.querySelector("#stall").addEventListener("mousedown", () => hold(38000));
+  window.freeze = (milliseconds) => {
+    setTimeout(() => hold(milliseconds), 200);
+    return true;
+  };
+  window.__appReady = true;
+</script>

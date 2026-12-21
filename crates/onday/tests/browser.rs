@@ -38,6 +38,7 @@ const RESTART_FRAME: &str = include_str!("fixture/restart-frame.html");
 const TOUCH: &str = include_str!("fixture/touch.html");
 const CARDS: &str = include_str!("fixture/cards.html");
 const CARD_FRAME: &str = include_str!("fixture/card-frame.html");
+const FREEZE: &str = include_str!("fixture/freeze.html");
 
 /// The fixture served from `127.0.0.1`, embedding a frame served from `localhost`: a
 /// different site, so the browser treats that frame as cross-origin.
@@ -100,6 +101,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
             let (status, kind, body) = match page {
                 "/" => ("200 OK", "text/html; charset=utf-8", index.to_string()),
                 "/restart" => ("200 OK", "text/html; charset=utf-8", RESTART.to_string()),
+                "/freeze" => ("200 OK", "text/html; charset=utf-8", FREEZE.to_string()),
                 "/reveal" => ("200 OK", "text/html; charset=utf-8", REVEAL.to_string()),
                 "/locked" => ("200 OK", "text/html; charset=utf-8", LOCKED.to_string()),
                 "/locked-shell" => ("200 OK", "text/html; charset=utf-8", LOCKED_SHELL.to_string()),
@@ -2454,4 +2456,122 @@ async fn firefox_taps_over_bidi() -> Result<()> {
 #[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
 async fn webkit_refuses_a_tap() -> Result<()> {
     tap_everywhere(Engine::Webkit).await
+}
+
+/// An action on a page too busy to answer ends soon after its timeout without
+/// touching the page, and one that froze it mid-click ends with that click.
+async fn actions_on_a_frozen_page(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let gave_up = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/freeze"), WaitUntil::Load)
+            .await?;
+        page.set_default_timeout(Duration::from_secs(1));
+        page.evaluate::<bool>("window.freeze(24000)").await?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let press = page.locator("#press");
+        let name = page.locator("#name");
+        unanswered("click", Duration::from_secs(8), press.click()).await?;
+        unanswered("fill", Duration::from_secs(8), name.fill("Ada")).await?;
+        unanswered("read", Duration::from_secs(8), press.inner_text()).await?;
+
+        page.set_default_timeout(Duration::from_secs(20));
+        press.click().await.context("click once the page answers")?;
+        let presses = page.locator("#presses").inner_text().await?;
+        ensure!(presses == "1", "{presses} presses landed instead of 1");
+        ensure!(
+            name.input_value().await?.is_empty(),
+            "the abandoned fill was typed"
+        );
+
+        let stall = page.locator("#stall");
+        unanswered("stall", Duration::from_secs(36), stall.click()).await
+    }
+    .await;
+    let closed = browser.close().await;
+    gave_up?;
+    closed
+}
+
+/// Require `action` to fail within `limit` because the browser did not answer.
+async fn unanswered<Outcome>(
+    what: &str,
+    limit: Duration,
+    action: impl Future<Output = Result<Outcome>>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let error = action
+        .await
+        .err()
+        .with_context(|| format!("{what} succeeded on a frozen page"))?;
+    let took = started.elapsed();
+    eprintln!("{what} gave up after {took:?}: {error:#}");
+    ensure!(
+        format!("{error:#}").contains("the browser did not answer") && took < limit,
+        "{what} ended after {took:?}: {error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Safari).await
+}
+
+/// Text that takes Safari longer to type than one command may take.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_types_a_long_text() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    let typed = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/freeze"), WaitUntil::Load)
+            .await?;
+        let text = "onday ".repeat(600);
+        let name = page.locator("#name");
+        name.fill(&text).await?;
+        let held = name.input_value().await?;
+        ensure!(
+            held == text,
+            "{} of {} characters landed",
+            held.len(),
+            text.len()
+        );
+        Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    typed?;
+    closed
 }

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::channel::{answered, is_unanswered};
 use crate::frame::Frame;
 use crate::keys::parse_chord;
 use crate::page::{
@@ -274,7 +275,8 @@ struct Checks {
     force: bool,
 }
 
-/// How long past its timeout a wait lets the browser answer the last question.
+/// How long past its timeout a wait, or an action still looking for its element,
+/// lets the browser answer the last question.
 const LAST_ANSWER: Duration = Duration::from_secs(5);
 
 /// Where a selector led.
@@ -456,6 +458,10 @@ impl Locator {
 
     /// Wait for exactly one match.
     async fn wait_one(&self, timeout: Duration) -> Result<ElementRef> {
+        self.bounded(timeout, self.poll_one(timeout)).await
+    }
+
+    async fn poll_one(&self, timeout: Duration) -> Result<ElementRef> {
         let start = Instant::now();
         let mut gap = Backoff::FAST.start;
         loop {
@@ -482,6 +488,16 @@ impl Locator {
     /// Resolve, scroll, and wait until the element is settled and would receive a
     /// pointer event at its centre.
     async fn actionable(&self, action: &str, checks: Checks, timeout: Duration) -> Result<Aim> {
+        self.bounded(timeout, self.poll_actionable(action, checks, timeout))
+            .await
+    }
+
+    async fn poll_actionable(
+        &self,
+        action: &str,
+        checks: Checks,
+        timeout: Duration,
+    ) -> Result<Aim> {
         let start = Instant::now();
         let hover = self
             .page
@@ -637,23 +653,26 @@ impl Locator {
         Ok(())
     }
 
-    /// One attempt as Playwright's `_performPointerAction`, up to the input: the
-    /// target stable and visible (and enabled), scrolled with this attempt's
-    /// alignment, its clickable point found, the hit there checked and the
-    /// page's guard raised.
     /// One attempt at aiming, where an error is another reason to try again:
     /// as Playwright's retry loop does, only a strictness violation or a
     /// browser that is gone ends the action. A frame that replaces its
     /// document while the action resolves into it, as a card-field iframe does
-    /// while it starts, is retried until the action's timeout.
-    async fn aim_pointer(&self, pointer: Pointer, retry: usize) -> Result<Attempt> {
-        match self.aim_pointer_once(pointer, retry).await {
+    /// while it starts, is retried until the action's timeout, `left` from now.
+    async fn aim_pointer(&self, pointer: Pointer, retry: usize, left: Duration) -> Result<Attempt> {
+        match self
+            .bounded(left, self.aim_pointer_once(pointer, retry))
+            .await
+        {
             Ok(attempt) => Ok(attempt),
             Err(error) if is_strictness(&error) || is_browser_gone(&error) => Err(error),
             Err(error) => Ok(Attempt::Retry(format!("{error:#}"))),
         }
     }
 
+    /// One attempt as Playwright's `_performPointerAction`, up to the input: the
+    /// target stable and visible (and enabled), scrolled with this attempt's
+    /// alignment, its clickable point found, the hit there checked and the
+    /// page's guard raised.
     async fn aim_pointer_once(&self, pointer: Pointer, retry: usize) -> Result<Attempt> {
         let Some(element) = self.resolve_strict().await? else {
             return Ok(Attempt::Retry("no element matches".to_string()));
@@ -753,6 +772,15 @@ impl Locator {
         }
     }
 
+    /// [`Self::lift_guard`] once `input` ran, unless the browser left the input
+    /// unanswered, as it would leave this question.
+    async fn missed(&self, input: &Result<()>, aim: &Aim, pointer: Pointer) -> Option<String> {
+        if input.as_ref().is_err_and(is_unanswered) {
+            return None;
+        }
+        self.lift_guard(aim, pointer).await
+    }
+
     // ── actions ────────────────────────────────────────────────────────────
 
     pub async fn click(&self) -> Result<()> {
@@ -846,7 +874,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt(action, retry, started, timeout, &last)
                 .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            let aim = match self.aim_pointer(pointer, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
@@ -854,7 +883,7 @@ impl Locator {
                 }
             };
             let performed = self.perform(gesture, &aim).await;
-            let missed = self.lift_guard(&aim, pointer).await;
+            let missed = self.missed(&performed, &aim, pointer).await;
             if let Err(failure) = &performed
                 && is_target_replaced(failure)
             {
@@ -938,7 +967,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("type into", retry, start, timeout, &last)
                 .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
+            let left = timeout.saturating_sub(start.elapsed());
+            let aim = match self.aim_pointer(pointer, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
@@ -951,7 +981,7 @@ impl Locator {
                 .page
                 .click_at(aim.point(), MouseButton::Left, 1, &[])
                 .await;
-            let missed = self.lift_guard(&aim, pointer).await;
+            let missed = self.missed(&clicked, &aim, pointer).await;
             clicked.with_context(|| format!("pointer click on {}", self.selector))?;
             if let Some(why) = missed {
                 last.record(why);
@@ -1164,7 +1194,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("drag", retry, started, timeout, &last)
                 .await?;
-            let from = match self.aim_pointer(press, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            let from = match self.aim_pointer(press, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
@@ -1268,7 +1299,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("drop onto", retry, started, timeout, &last)
                 .await?;
-            match self.aim_pointer(drop, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            match self.aim_pointer(drop, retry, left).await? {
                 Attempt::Aimed(aim) => {
                     self.lift_guard(&aim, drop).await;
                     return Ok(aim);
@@ -1506,21 +1538,23 @@ impl Locator {
         self.bounded(timeout, self.poll_for(state, timeout)).await
     }
 
-    /// Give up on `wait`, which ends by itself at `timeout`, when a browser that
+    /// Give up on `work`, which ends by itself at `timeout`, when a browser that
     /// has stopped answering keeps it from doing so.
-    pub(crate) async fn bounded<Outcome>(
+    pub(crate) fn bounded<Outcome>(
         &self,
         timeout: Duration,
-        wait: impl Future<Output = Result<Outcome>>,
-    ) -> Result<Outcome> {
-        tokio::time::timeout(timeout.saturating_add(LAST_ANSWER), wait)
-            .await
-            .with_context(|| {
-                format!(
-                    "waiting for {}: the browser did not answer within {LAST_ANSWER:?} of the {timeout:?} timeout",
-                    self.selector
-                )
-            })?
+        work: impl Future<Output = Result<Outcome>>,
+    ) -> impl Future<Output = Result<Outcome>> {
+        let work = answered(timeout.saturating_add(LAST_ANSWER), work);
+        async move {
+            work.await.map_err(|error| {
+                if is_unanswered(&error) {
+                    error.context(format!("waiting for {}", self.selector))
+                } else {
+                    error
+                }
+            })
+        }
     }
 
     async fn poll_for(&self, state: ElementState, timeout: Duration) -> Result<()> {

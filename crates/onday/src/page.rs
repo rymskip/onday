@@ -24,7 +24,7 @@ use thirtyfour::{WebDriver, WebElement, WindowHandle};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::channel::BidiChannel;
+use crate::channel::{BidiChannel, classic, is_unanswered};
 use crate::context::{BrowserContext, ContextInner};
 use crate::cookie::Cookie;
 use crate::engine::Engine;
@@ -549,8 +549,7 @@ impl Page {
         };
         let mut current = self.context.session.classic_window.lock().await;
         if current.as_ref() != Some(&handle) {
-            self.driver()
-                .switch_to_window(handle.clone())
+            classic(self.driver().switch_to_window(handle.clone()))
                 .await
                 .context("switch the session's window to this tab")?;
             *current = Some(handle);
@@ -599,10 +598,9 @@ impl Page {
         let driver = self.driver_on_tab().await?;
         for cookie in cookies {
             let name = cookie.name.clone();
-            let mut classic = thirtyfour::Cookie::from(cookie);
-            classic.domain = domain.clone();
-            driver
-                .add_cookie(classic)
+            let mut host_cookie = thirtyfour::Cookie::from(cookie);
+            host_cookie.domain = domain.clone();
+            classic(driver.add_cookie(host_cookie))
                 .await
                 .with_context(|| format!("add cookie {name} for this page's host"))?;
         }
@@ -611,9 +609,7 @@ impl Page {
 
     /// Minimize the window this page's tab lives in.
     pub async fn minimize_window(&self) -> Result<()> {
-        self.driver_on_tab()
-            .await?
-            .minimize_window()
+        classic(self.driver_on_tab().await?.minimize_window())
             .await
             .context("minimize the window")
     }
@@ -1099,7 +1095,9 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let url = self.driver().current_url().await.context("read the URL")?;
+                let url = classic(self.driver().current_url())
+                    .await
+                    .context("read the URL")?;
                 drop(window);
                 Ok(url.to_string())
             }
@@ -2076,6 +2074,10 @@ impl Page {
             });
         }
         let clicked = self.pointer(origin, actions).await;
+        // A browser that left the click unanswered would leave the keys so too.
+        if clicked.as_ref().is_err_and(is_unanswered) {
+            return clicked;
+        }
         self.keys(
             frame,
             modifiers
@@ -2235,9 +2237,7 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let png = self
-                    .driver()
-                    .screenshot_as_png()
+                let png = classic(self.driver().screenshot_as_png())
                     .await
                     .context("take a screenshot")?;
                 drop(window);
@@ -2351,8 +2351,7 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                self.driver()
-                    .set_window_rect(0, 0, width, height)
+                classic(self.driver().set_window_rect(0, 0, width, height))
                     .await
                     .context("size the window")?;
                 drop(window);
@@ -2381,8 +2380,7 @@ impl Page {
             .1
             .checked_add(short_height)
             .context("window height overflows")?;
-        self.driver()
-            .set_window_rect(0, 0, width, height)
+        classic(self.driver().set_window_rect(0, 0, width, height))
             .await
             .context("grow the window to show its whole viewport")?;
         let after = self.window_fit().await?;
@@ -2453,22 +2451,18 @@ impl Page {
             }
             PageTarget::Classic(handle) => {
                 let mut current = self.classic_window().await?;
-                self.driver()
-                    .close_window()
+                classic(self.driver().close_window())
                     .await
                     .context("close the window")?;
                 *current = None;
                 drop(current);
-                if let Some(next) = self
-                    .driver()
-                    .windows()
+                if let Some(next) = classic(self.driver().windows())
                     .await
                     .context("list windows")?
                     .into_iter()
                     .find(|other| other != handle)
                 {
-                    self.driver()
-                        .switch_to_window(next)
+                    classic(self.driver().switch_to_window(next))
                         .await
                         .context("switch to a remaining window")?;
                 }
@@ -2495,13 +2489,22 @@ impl Page {
             PageTarget::Bidi(_) => Ok(self.inner.events.dialog()),
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let text = self.driver().get_alert_text().await;
+                let text = classic(self.driver().get_alert_text()).await;
                 drop(window);
-                Ok(text.ok().map(|message| Dialog {
-                    kind: "unknown".to_string(),
-                    message,
-                    default_value: None,
-                }))
+                match text {
+                    Ok(message) => Ok(Some(Dialog {
+                        kind: "unknown".to_string(),
+                        message,
+                        default_value: None,
+                    })),
+                    Err(error) if is_unanswered(&error) => {
+                        Err(error).context("look for an open dialog")
+                    }
+                    Err(error) => {
+                        tracing::trace!("no dialog to read: {error:#}");
+                        Ok(None)
+                    }
+                }
             }
         }
     }
@@ -2524,19 +2527,16 @@ impl Page {
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
                 if let Some(text) = prompt_text {
-                    self.driver()
-                        .send_alert_text(text)
+                    classic(self.driver().send_alert_text(text))
                         .await
                         .context("type into the prompt")?;
                 }
                 if accept {
-                    self.driver()
-                        .accept_alert()
+                    classic(self.driver().accept_alert())
                         .await
                         .context("accept the dialog")?;
                 } else {
-                    self.driver()
-                        .dismiss_alert()
+                    classic(self.driver().dismiss_alert())
                         .await
                         .context("dismiss the dialog")?;
                 }
@@ -2753,21 +2753,22 @@ impl Page {
         // Unknown while inside a frame, so that after a call dropped there the next
         // one switches to the window again, which also leaves the frame.
         let shown = if path.is_empty() { None } else { window.take() };
-        let mut entered = Ok(());
-        for iframe in path {
-            if let Err(error) = iframe.clone().enter_frame().await {
-                entered = Err(error).with_context(|| format!("enter frame {}", frame.prefix));
-                break;
+        let result = classic(async {
+            for iframe in path {
+                iframe
+                    .clone()
+                    .enter_frame()
+                    .await
+                    .with_context(|| format!("enter frame {}", frame.prefix))?;
             }
+            op().await
+        })
+        .await;
+        if result.as_ref().is_err_and(is_unanswered) {
+            return result;
         }
-        let result = match entered {
-            Ok(()) => op().await,
-            Err(error) => Err(error),
-        };
         if !path.is_empty() {
-            let reset = self
-                .driver()
-                .enter_default_frame()
+            let reset = classic(self.driver().enter_default_frame())
                 .await
                 .context("return to the top document");
             if let Err(error) = reset {
@@ -2795,8 +2796,7 @@ impl Page {
         let mut current = self.context.session.classic_window.lock().await;
         if current.as_ref() != Some(handle) {
             *current = None;
-            self.driver()
-                .switch_to_window(handle.clone())
+            classic(self.driver().switch_to_window(handle.clone()))
                 .await
                 .context("switch to the page's window")?;
             *current = Some(handle.clone());
@@ -2804,6 +2804,10 @@ impl Page {
         Ok(current)
     }
 }
+
+/// How many characters one command types. Safari takes about 10 ms for each, and
+/// every command has to be answered within its budget.
+const TYPED_PER_COMMAND: usize = 500;
 
 /// Keyboard input to the focused element.
 pub struct Keyboard<'a> {
@@ -2831,20 +2835,24 @@ impl Keyboard<'_> {
 
     /// Type text a character at a time.
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        let actions = text
-            .chars()
-            .flat_map(|character| {
-                [
-                    KeyAction::KeyDown {
-                        value: character.to_string(),
-                    },
-                    KeyAction::KeyUp {
-                        value: character.to_string(),
-                    },
-                ]
-            })
-            .collect();
-        self.page.keys(&self.frame, actions).await
+        let characters: Vec<char> = text.chars().collect();
+        for part in characters.chunks(TYPED_PER_COMMAND) {
+            let actions = part
+                .iter()
+                .flat_map(|character| {
+                    [
+                        KeyAction::KeyDown {
+                            value: character.to_string(),
+                        },
+                        KeyAction::KeyUp {
+                            value: character.to_string(),
+                        },
+                    ]
+                })
+                .collect();
+            self.page.keys(&self.frame, actions).await?;
+        }
+        Ok(())
     }
 
     pub async fn down(&self, key: &str) -> Result<()> {
