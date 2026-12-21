@@ -167,6 +167,7 @@ Tools that target an element accept a snapshot `ref` or a `selector`.
 
 ```sh
 cargo test                       # unit tests
+cargo deny check advisories      # vulnerable, unsound or yanked dependencies
 ONDAY_CHROMIUM_EXECUTABLE=/path/to/chrome ONDAY_FIREFOX_EXECUTABLE=/path/to/firefox \
 ONDAY_WEBKIT_DRIVER=/path/to/Release/minidriver \
   cargo test -p onday --test browser -- --ignored   # real browsers, BiDi and Classic
