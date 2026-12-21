@@ -90,10 +90,11 @@ pub struct NetworkEntry {
     /// What started the request, as the browser names it (`fetch`,
     /// `xmlhttprequest`, `script`, `img`, ...); `None` when it does not say.
     pub initiator_type: Option<String>,
-    /// Failed after the document that made it had begun to leave. WebKit
-    /// cancels such requests with the message it gives any failure, so only
-    /// the in-page capture can tell; live events name the cancellation in
-    /// `error` instead (`net::ERR_ABORTED`, `NS_BINDING_ABORTED`).
+    /// Ended with the document that made it. WebKit cancels such requests with
+    /// the message it gives any failure, so only the in-page capture can tell,
+    /// and Chromium can report no end at all. Where a live event does report
+    /// the cancellation, `error` names it instead (`net::ERR_ABORTED`,
+    /// `NS_BINDING_ABORTED`).
     #[serde(default)]
     pub leaving: bool,
 }
@@ -109,6 +110,28 @@ impl NetworkEntry {
             self.initiator_type.as_deref(),
             Some("fetch" | "xmlhttprequest")
         )
+    }
+}
+
+impl From<&BeforeRequestSentEvent> for NetworkEntry {
+    fn from(event: &BeforeRequestSentEvent) -> Self {
+        NetworkEntry {
+            seq: 0,
+            id: event.request.request.as_str().to_string(),
+            method: event.request.method.clone(),
+            url: event.request.url.clone(),
+            status: None,
+            status_text: None,
+            mime_type: None,
+            error: None,
+            started: event.timestamp,
+            settled_at: None,
+            duration_ms: None,
+            request_headers: event.request.headers.iter().map(Header::from).collect(),
+            response_headers: Vec::new(),
+            initiator_type: event.request.initiator_type.clone(),
+            leaving: false,
+        }
     }
 }
 
@@ -178,6 +201,8 @@ struct History {
     network: VecDeque<NetworkEntry>,
     next_console: u64,
     next_network: u64,
+    /// The frame that made each request still in flight, by the request's id.
+    makers: HashMap<String, BrowsingContextId>,
 }
 
 /// The event history and live channels of one page.
@@ -251,47 +276,51 @@ impl PageEvents {
         publish(&self.console_tx, message);
     }
 
-    pub(crate) fn request_started(
-        &self,
-        id: String,
-        method: String,
-        url: String,
-        started: u64,
-        headers: Vec<Header>,
-        initiator_type: Option<String>,
-    ) {
+    /// Record `entry`, which `context` asked for, as the page's next request.
+    pub(crate) fn request_started(&self, context: BrowsingContextId, mut entry: NetworkEntry) {
         let mut history = self.lock_history();
         if history
             .network
             .iter()
-            .any(|entry| entry.id == id && !entry.is_settled())
+            .any(|known| known.id == entry.id && !known.is_settled())
         {
             return;
         }
         history.next_network = history.next_network.saturating_add(1);
-        let seq = history.next_network;
-        history.network.push_back(NetworkEntry {
-            seq,
-            id,
-            method,
-            url,
-            status: None,
-            status_text: None,
-            mime_type: None,
-            error: None,
-            started,
-            settled_at: None,
-            duration_ms: None,
-            request_headers: headers,
-            response_headers: Vec::new(),
-            initiator_type,
-            leaving: false,
-        });
-        if history.network.len() > NETWORK_CAP {
-            history.network.pop_front();
+        entry.seq = history.next_network;
+        history.makers.insert(entry.id.clone(), context);
+        history.network.push_back(entry);
+        if history.network.len() > NETWORK_CAP
+            && let Some(dropped) = history.network.pop_front()
+        {
+            history.makers.remove(&dropped.id);
         }
         drop(history);
         self.bump_activity();
+    }
+
+    /// Settle the fetches and XHRs whose document in `context` is gone, as
+    /// Chromium reports no end for one it dropped with its document. `successor`
+    /// is when the next document there began, if one did: what started since is
+    /// that document's.
+    pub(crate) fn document_gone(&self, context: &BrowsingContextId, successor: Option<u64>) {
+        let dropped: Vec<String> = {
+            let history = self.lock_history();
+            history
+                .network
+                .iter()
+                .filter(|entry| entry.is_fetch() && !entry.is_settled())
+                .filter(|entry| successor.is_none_or(|began| entry.started < began))
+                .filter(|entry| history.makers.get(&entry.id) == Some(context))
+                .map(|entry| entry.id.clone())
+                .collect()
+        };
+        for id in dropped {
+            self.request_settled(&id, |entry| {
+                entry.error = Some("the document that made the request is gone".to_owned());
+                entry.leaving = true;
+            });
+        }
     }
 
     fn bump_activity(&self) {
@@ -318,12 +347,16 @@ impl PageEvents {
                 .iter_mut()
                 .rev()
                 .find(|entry| entry.id == id && !entry.is_settled());
-            entry.map(|entry| {
+            let settled = entry.map(|entry| {
                 settle(entry);
                 entry.settled_at = finished;
                 entry.duration_ms = finished.map(|at| at.saturating_sub(entry.started));
                 entry.clone()
-            })
+            });
+            if let Some(entry) = &settled {
+                history.makers.remove(&entry.id);
+            }
+            settled
         };
         if let Some(entry) = settled {
             self.bump_activity();
@@ -649,6 +682,15 @@ impl EventHub {
             FetchErrorEvent::METHOD => {
                 decode(event.params).map(|failed| self.on_fetch_error(failed))
             }
+            // Read here as well as with the navigations, so that a request and the
+            // end of its document are handled in the order they happened.
+            NavigationCommitted::METHOD => {
+                decode::<NavigationCommitted>(event.params).map(|committed| {
+                    self.on_document_gone(&committed.context, Some(committed.timestamp));
+                })
+            }
+            ContextDestroyed::METHOD => decode::<ContextDestroyed>(event.params)
+                .map(|destroyed| self.on_document_gone(&destroyed.0.context, None)),
             _ => return,
         };
         if let Err(error) = handled {
@@ -660,16 +702,25 @@ impl EventHub {
         let Some((context, page)) = self.page_for(event.context.as_ref()) else {
             return;
         };
-        page.request_started(
-            event.request.request.as_str().to_string(),
-            event.request.method.clone(),
-            event.request.url.clone(),
-            event.timestamp,
-            event.request.headers.iter().map(Header::from).collect(),
-            event.request.initiator_type.clone(),
-        );
+        if let Some(maker) = event.context.clone() {
+            page.request_started(maker, NetworkEntry::from(&event));
+        }
         if event.is_blocked {
             crate::route::dispatch(self.bidi.clone(), context, page, event);
+        }
+    }
+
+    /// Every page is asked, as a removed frame may already be off the record of
+    /// which page it was in.
+    fn on_document_gone(&self, context: &BrowsingContextId, successor: Option<u64>) {
+        let pages: Vec<Arc<PageEvents>> = self
+            .lock()
+            .pages
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for page in pages {
+            page.document_gone(context, successor);
         }
     }
 
@@ -912,7 +963,59 @@ fn now_ms() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{DialogPolicy, PageEvents, decode, now_ms};
-    use crate::proto::NavigationStartedEvent;
+    use crate::proto::{BeforeRequestSentEvent, NavigationStartedEvent};
+    use std::sync::Arc;
+    use thirtyfour::bidi::BrowsingContextId;
+
+    /// Record a request for `path`, which is also its id, made by `context`.
+    fn start(
+        events: &Arc<PageEvents>,
+        context: &str,
+        path: &str,
+        started: u64,
+        initiator: Option<&str>,
+    ) {
+        let event: BeforeRequestSentEvent = decode(serde_json::json!({
+            "context": context,
+            "timestamp": started,
+            "request": {
+                "request": path,
+                "method": "GET",
+                "url": format!("http://127.0.0.1/{path}"),
+                "headers": [],
+                "initiatorType": initiator,
+            },
+        }))
+        .expect("a request as BiDi sends it");
+        events.request_started(BrowsingContextId::from(context), (&event).into());
+    }
+
+    /// Chromium never reports the end of a fetch it dropped with its document.
+    #[test]
+    fn a_document_takes_its_open_fetches_with_it() {
+        let events = PageEvents::new(DialogPolicy::default());
+        let fetch = Some("fetch");
+        start(&events, "tab-1", "left", 10, fetch);
+        start(&events, "tab-1", "page", 10, None);
+        start(&events, "frame-1", "framed", 10, fetch);
+        start(&events, "tab-1", "fresh", 20, fetch);
+
+        events.document_gone(&BrowsingContextId::from("tab-1"), Some(20));
+        assert_eq!(
+            events.open_fetches(),
+            ["http://127.0.0.1/framed", "http://127.0.0.1/fresh"]
+        );
+        let entries = events.network_after(0);
+        let left = entries.first().expect("the dropped fetch is on record");
+        assert!(left.leaving && left.error.is_some(), "{left:?}");
+        assert!(
+            entries.get(1).is_some_and(|page| !page.is_settled()),
+            "the new document's own request still has its response to come"
+        );
+
+        events.document_gone(&BrowsingContextId::from("frame-1"), None);
+        assert_eq!(events.open_fetches(), ["http://127.0.0.1/fresh"]);
+    }
 
     /// Firefox starts a history traversal without the URL the spec requires.
     #[test]
@@ -931,19 +1034,12 @@ mod tests {
     fn a_settled_request_carries_when_it_settled() {
         let events = PageEvents::new(DialogPolicy::default());
         let started = now_ms().expect("the clock reads after the epoch");
-        events.request_started(
-            "request-1".to_string(),
-            "GET".to_string(),
-            "http://127.0.0.1/api/thing".to_string(),
-            started,
-            Vec::new(),
-            Some("fetch".to_string()),
-        );
+        start(&events, "tab-1", "api/thing", started, Some("fetch"));
         assert_eq!(events.open_fetches(), ["http://127.0.0.1/api/thing"]);
         let open = events.network_after(0);
         assert_eq!(open.first().and_then(|entry| entry.settled_at), None);
 
-        events.request_settled("request-1", |entry| {
+        events.request_settled("api/thing", |entry| {
             entry.error = Some("net::ERR_ABORTED".to_string());
         });
         let settled = events.network_after(0);
@@ -965,14 +1061,7 @@ mod tests {
             ("unknown", None),
             ("xhr", Some("xmlhttprequest")),
         ] {
-            events.request_started(
-                id.to_string(),
-                "GET".to_string(),
-                format!("http://127.0.0.1/{id}"),
-                0,
-                Vec::new(),
-                initiator.map(str::to_string),
-            );
+            start(&events, "tab-1", id, 0, initiator);
         }
         assert_eq!(events.open_fetches(), ["http://127.0.0.1/xhr"]);
         assert_eq!(*events.activity.borrow(), 3);
