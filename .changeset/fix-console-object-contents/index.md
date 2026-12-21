@@ -14,3 +14,4 @@ In commit order.
 | 2026-12-21 06:22 | 33c29fb | [fix(wait): allow for requests Safari hides, and end when a browser hangs](2026-12-21-0622-wait-safari-and-hangs.md) | 63a2690 (2026-12-21), e8050d3 (2026-09-12) |
 | 2026-12-21 06:22 | 2dab4ec | [fix(mcp): keep the current tab when others open or close](2026-12-21-0622-current-tab.md) | e8050d3 (2026-09-12) |
 | 2026-12-21 12:34 | aaa7e73 | [build(deps): check advisories in CI and update what they name](2026-12-21-1234-advisories.md) | |
+| 2026-12-21 13:05 | f2500a2 | [fix(input): end actions soon after their timeout when a browser hangs](2026-12-21-1305-actions-on-a-hung-browser.md) | |
