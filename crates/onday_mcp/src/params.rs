@@ -99,6 +99,18 @@ pub struct TargetOnlyParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct WheelParams {
+    #[schemars(description = "Pixels to scroll right; negative scrolls left (default 0)")]
+    #[serde(default)]
+    pub delta_x: i64,
+    #[schemars(description = "Pixels to scroll down; negative scrolls up (default 0)")]
+    #[serde(default)]
+    pub delta_y: i64,
+    #[serde(flatten)]
+    pub target: TargetParams,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TypeParams {
     #[serde(flatten)]
     pub target: TargetParams,
@@ -206,6 +218,15 @@ pub struct WaitParams {
     #[schemars(description = "Give up after this many seconds (default 30)")]
     #[serde(default)]
     pub timeout: Option<f64>,
+    #[schemars(
+        description = "For text and selector: answer early once the page has settled without it, a request or script fails, or the page leaves its origin (default true). Pass false to wait until the timeout, for content the server pushes to a quiet page, as over a WebSocket"
+    )]
+    #[serde(default = "enabled")]
+    pub until_settled: bool,
+}
+
+const fn enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

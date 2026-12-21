@@ -1,14 +1,15 @@
 //! The session: its id, and the directory `<output-dir>/<id>/` with its lock,
 //! metadata, profile, logs, screenshots and downloads. The directory is created by
 //! the first tool that needs it, so a server started in a project leaves nothing
-//! behind until a browser tool runs.
+//! behind until a browser tool runs. What is moved or deleted from it later is
+//! created again by the next tool.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, RandomState};
-use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use onday::{ConsoleMessage, Engine, NetworkEntry};
@@ -19,6 +20,9 @@ use tokio::sync::OnceCell;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::profile::ProfileSource;
+
+/// What the session directory holds besides files and profiles.
+const SUBDIRECTORIES: [&str; 4] = ["logs", "screenshots", "downloads", "snapshots"];
 
 pub struct Session {
     pub id: String,
@@ -43,14 +47,18 @@ impl Session {
         })
     }
 
-    /// The session directory, created and locked on first use.
+    /// The session directory, created and locked on first use, and put back
+    /// where any of it was moved or deleted since.
     pub async fn dir(&self) -> Result<Arc<SessionDir>> {
-        self.dir
+        let dir = self
+            .dir
             .get_or_try_init(|| async {
                 SessionDir::open(&self.id, &self.root, &self.log).map(Arc::new)
             })
-            .await
-            .cloned()
+            .await?;
+        dir.restore()
+            .with_context(|| format!("restore {}", self.root.display()))?;
+        Ok(dir.clone())
     }
 
     /// Another session in the same output directory, to copy a profile from.
@@ -72,27 +80,72 @@ impl Session {
     }
 }
 
+/// A file held open for the session, and the path it was opened at.
+struct SessionFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl SessionFile {
+    fn append(path: PathBuf) -> Result<SessionFile> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        Ok(SessionFile { path, file })
+    }
+
+    /// Whether the open file is still the one at its path: a handle follows a
+    /// file that is moved, and outlives one that is deleted.
+    fn in_place(&self) -> Result<bool> {
+        let there = match std::fs::metadata(&self.path) {
+            Ok(there) => there,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat {}", self.path.display()));
+            }
+        };
+        let held = self
+            .file
+            .metadata()
+            .with_context(|| format!("stat the open {}", self.path.display()))?;
+        Ok((held.dev(), held.ino()) == (there.dev(), there.ino()))
+    }
+
+    /// Open the log again at its path if it is no longer there.
+    fn reopen_if_gone(&mut self) -> Result<()> {
+        if !self.in_place()? {
+            *self = SessionFile::append(self.path.clone())?;
+        }
+        Ok(())
+    }
+}
+
 /// Tracing output: stderr until the session directory exists, then `logs/mcp.log`.
 #[derive(Clone, Default)]
-pub struct McpLog(Arc<OnceLock<Mutex<File>>>);
+pub struct McpLog(Arc<Mutex<Option<SessionFile>>>);
 
-pub enum McpLogWriter<'a> {
-    File(MutexGuard<'a, File>),
-    Stderr(std::io::Stderr),
+impl McpLog {
+    fn lock(&self) -> MutexGuard<'_, Option<SessionFile>> {
+        locked(&self.0)
+    }
 }
+
+pub struct McpLogWriter<'a>(MutexGuard<'a, Option<SessionFile>>);
 
 impl Write for McpLogWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            McpLogWriter::File(file) => file.write(buf),
-            McpLogWriter::Stderr(stderr) => stderr.write(buf),
+        match self.0.as_mut() {
+            Some(log) => log.file.write(buf),
+            None => std::io::stderr().write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            McpLogWriter::File(file) => file.flush(),
-            McpLogWriter::Stderr(stderr) => stderr.flush(),
+        match self.0.as_mut() {
+            Some(log) => log.file.flush(),
+            None => std::io::stderr().flush(),
         }
     }
 }
@@ -101,22 +154,20 @@ impl<'a> MakeWriter<'a> for McpLog {
     type Writer = McpLogWriter<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        match self.0.get() {
-            Some(file) => {
-                McpLogWriter::File(file.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-            }
-            None => McpLogWriter::Stderr(std::io::stderr()),
-        }
+        McpLogWriter(self.lock())
     }
 }
 
 pub struct SessionDir {
     id: String,
     root: PathBuf,
-    // Held for the process lifetime; the OS releases it if the process dies.
-    lock: File,
-    console_log: Mutex<File>,
-    network_log: Mutex<File>,
+    /// Held for the process lifetime; the OS releases it if the process dies.
+    lock: Mutex<SessionFile>,
+    console_log: Mutex<SessionFile>,
+    network_log: Mutex<SessionFile>,
+    mcp_log: McpLog,
+    /// What `session.json` last said.
+    metadata: Mutex<String>,
 }
 
 #[derive(Serialize)]
@@ -132,50 +183,64 @@ struct Metadata<'a> {
 impl SessionDir {
     /// Create (or reclaim) the session directory, take its lock and start `logs/mcp.log`.
     fn open(id: &str, root: &Path, log: &McpLog) -> Result<SessionDir> {
-        for dir in ["logs", "screenshots", "downloads", "snapshots"] {
-            std::fs::create_dir_all(root.join(dir))
-                .with_context(|| format!("create {}", root.join(dir).display()))?;
-        }
-        let lock_path = root.join("lock");
-        let mut lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(&lock_path)
-            .with_context(|| format!("open {}", lock_path.display()))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let holder = std::fs::read_to_string(&lock_path)
-                    .map(|pid| pid.trim().to_string())
-                    .unwrap_or_else(|error| format!("unreadable: {error}"));
-                bail!(
-                    "session {id} is in use by another onday_mcp (pid {holder}); pick another --session"
-                );
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("lock {}", lock_path.display()));
-            }
-        }
-        lock.set_len(0).context("reset the lock file")?;
-        write!(lock, "{}", std::process::id()).context("record the pid in the lock file")?;
-        let console_log = append(&root.join("logs/console.log"))?;
-        let network_log = append(&root.join("logs/network.log"))?;
-        let mcp_log = append(&root.join("logs/mcp.log"))?;
+        create_subdirectories(root)?;
+        let lock = take_lock(id, root)?;
+        let console_log = SessionFile::append(root.join("logs/console.log"))?;
+        let network_log = SessionFile::append(root.join("logs/network.log"))?;
+        let mcp_log = SessionFile::append(root.join("logs/mcp.log"))?;
         let dir = SessionDir {
             id: id.to_string(),
             root: root.to_path_buf(),
-            lock,
+            lock: Mutex::new(lock),
             console_log: Mutex::new(console_log),
             network_log: Mutex::new(network_log),
+            mcp_log: log.clone(),
+            metadata: Mutex::new(String::new()),
         };
         dir.write_metadata(None, None)?;
-        if log.0.set(Mutex::new(mcp_log)).is_err() {
-            bail!("the MCP log was already redirected to a session directory");
-        }
+        *log.lock() = Some(mcp_log);
         tracing::info!("session {id} at {}", root.display());
         Ok(dir)
+    }
+
+    /// Whether the directory at the session's path is still the one it opened.
+    pub fn in_place(&self) -> Result<bool> {
+        locked(&self.lock).in_place()
+    }
+
+    /// Create again whatever was moved or deleted. A session that lost its
+    /// directory takes the lock of the new one, and fails if another process has
+    /// taken the session's name meanwhile.
+    fn restore(&self) -> Result<()> {
+        create_subdirectories(&self.root)?;
+        let moved = {
+            let mut lock = locked(&self.lock);
+            let moved = !lock.in_place()?;
+            if moved {
+                *lock = take_lock(&self.id, &self.root)?;
+            }
+            moved
+        };
+        locked(&self.console_log).reopen_if_gone()?;
+        locked(&self.network_log).reopen_if_gone()?;
+        if let Some(log) = self.mcp_log.lock().as_mut() {
+            log.reopen_if_gone()?;
+        }
+        let metadata = self.root.join("session.json");
+        if !metadata
+            .try_exists()
+            .with_context(|| format!("stat {}", metadata.display()))?
+        {
+            std::fs::write(&metadata, locked(&self.metadata).as_str())
+                .context("write session.json")?;
+        }
+        if moved {
+            tracing::warn!(
+                "the session directory was moved or deleted; created it again at {}",
+                self.root.display()
+            );
+        }
+        Ok(())
     }
 
     pub fn profile(&self, engine: Engine) -> PathBuf {
@@ -211,7 +276,9 @@ impl SessionDir {
             protocol,
         };
         let text = serde_json::to_string_pretty(&metadata).context("serialize session.json")?;
-        std::fs::write(self.root.join("session.json"), text).context("write session.json")
+        std::fs::write(self.root.join("session.json"), &text).context("write session.json")?;
+        *locked(&self.metadata) = text;
+        Ok(())
     }
 
     pub fn log_console(&self, message: &ConsoleMessage) {
@@ -247,29 +314,62 @@ impl SessionDir {
 
     /// The pid holding this session, for status output.
     pub fn holder(&self) -> Result<String> {
+        let lock = locked(&self.lock);
         // Positional: the handle's cursor sits past the pid it wrote.
-        let length = self.lock.metadata().context("stat the lock file")?.len();
+        let length = lock.file.metadata().context("stat the lock file")?.len();
         let mut pid = vec![0; usize::try_from(length).context("size the lock file")?];
-        self.lock
+        lock.file
             .read_exact_at(&mut pid, 0)
             .context("read the lock file")?;
         String::from_utf8(pid).context("decode the lock file")
     }
 }
 
-fn write_line(file: &Mutex<File>, line: &str) {
-    let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(error) = writeln!(file, "{line}") {
-        tracing::warn!("writing a session log failed: {error}");
+fn create_subdirectories(root: &Path) -> Result<()> {
+    for name in SUBDIRECTORIES {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
     }
+    Ok(())
 }
 
-fn append(path: &Path) -> Result<File> {
-    OpenOptions::new()
+/// Lock the session directory for this process and record its pid.
+fn take_lock(id: &str, root: &Path) -> Result<SessionFile> {
+    let path = root.join("lock");
+    let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let holder = std::fs::read_to_string(&path)
+                .map(|pid| pid.trim().to_string())
+                .unwrap_or_else(|error| format!("unreadable: {error}"));
+            bail!(
+                "session {id} is in use by another onday_mcp (pid {holder}); pick another --session"
+            );
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("lock {}", path.display()));
+        }
+    }
+    file.set_len(0).context("reset the lock file")?;
+    write!(file, "{}", std::process::id()).context("record the pid in the lock file")?;
+    Ok(SessionFile { path, file })
+}
+
+fn locked<Held>(slot: &Mutex<Held>) -> MutexGuard<'_, Held> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_line(log: &Mutex<SessionFile>, line: &str) {
+    if let Err(error) = writeln!(locked(log).file, "{line}") {
+        tracing::warn!("writing a session log failed: {error}");
+    }
 }
 
 /// Where the session at `root` keeps its `engine` browser profile.
@@ -378,6 +478,86 @@ mod tests {
             refusal.to_string().contains(&sibling.display().to_string()),
             "{refusal:#}"
         );
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    #[tokio::test]
+    async fn a_moved_directory_is_created_again_with_its_logs() {
+        let base = std::env::temp_dir().join(format!("onday-moved-test-{}", std::process::id()));
+        let session = shared(&base);
+        let dir = session.dir().await.expect("open on first use");
+        dir.write_metadata(Some(Engine::Firefox), Some("bidi".to_string()))
+            .expect("record the browser");
+        write_line(&dir.console_log, "before the move");
+        let away = base.join("away");
+        std::fs::rename(&session.root, &away).expect("move the directory away");
+        assert!(!dir.in_place().expect("look for the directory"));
+
+        let restored = session.dir().await.expect("create it again");
+        assert!(restored.in_place().expect("look for the directory"));
+        for name in SUBDIRECTORIES {
+            assert!(session.root.join(name).is_dir(), "{name} is missing");
+        }
+        // Through the handle taken before the move, as a page's log stream holds it.
+        write_line(&dir.console_log, "after the move");
+        write_line(&dir.network_log, "a request");
+        writeln!(session.log.make_writer(), "a trace").expect("write the MCP log");
+        assert_eq!(
+            read(session.root.join("logs/console.log")),
+            "after the move\n"
+        );
+        assert_eq!(read(session.root.join("logs/network.log")), "a request\n");
+        assert!(read(session.root.join("logs/mcp.log")).contains("a trace"));
+        assert_eq!(read(away.join("logs/console.log")), "before the move\n");
+        assert_eq!(
+            read(session.root.join("session.json")),
+            read(away.join("session.json"))
+        );
+        assert_eq!(
+            read(session.root.join("lock")),
+            std::process::id().to_string()
+        );
+        assert!(
+            shared(&base).dir().await.is_err(),
+            "the recreated directory is not locked"
+        );
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_part_of_the_directory_is_created_again() {
+        let base = std::env::temp_dir().join(format!("onday-part-test-{}", std::process::id()));
+        let session = shared(&base);
+        let dir = session.dir().await.expect("open on first use");
+        write_line(&dir.network_log, "kept");
+        std::fs::remove_dir_all(dir.snapshots()).expect("delete the snapshots");
+        std::fs::remove_file(session.root.join("logs/console.log")).expect("delete a log");
+        session.dir().await.expect("create the parts again");
+        assert!(dir.snapshots().is_dir());
+        write_line(&dir.console_log, "after");
+        assert_eq!(read(session.root.join("logs/console.log")), "after\n");
+        assert_eq!(read(session.root.join("logs/network.log")), "kept\n");
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_name_was_taken_does_not_share_the_new_directory() {
+        let base = std::env::temp_dir().join(format!("onday-taken-test-{}", std::process::id()));
+        let first = shared(&base);
+        first.dir().await.expect("first open");
+        std::fs::rename(&first.root, base.join("away")).expect("move the directory away");
+        let second = shared(&base);
+        second.dir().await.expect("open under the free name");
+        let refused = first.dir().await.err().expect("shared a taken directory");
+        assert!(
+            format!("{refused:#}").contains("in use by another onday_mcp"),
+            "{refused:#}"
+        );
+        std::fs::remove_dir_all(&base).expect("clean up");
     }
 
     #[tokio::test]

@@ -50,6 +50,8 @@ pub struct Coverage {
     pub directed_downloads: bool,
     /// A screenshot can take the whole scrollable document.
     pub full_page_screenshots: bool,
+    /// `Locator::tap` and `Touchscreen::tap` can send touch input.
+    pub touch: bool,
     /// `Page::add_virtual_authenticator` can attach a WebAuthn authenticator.
     pub virtual_authenticators: bool,
     /// `BrowserContext::add_cookies` keeps a cookie whose domain has no leading
@@ -82,6 +84,7 @@ impl Coverage {
             },
             directed_downloads: full_bidi,
             full_page_screenshots: protocol == Protocol::Bidi,
+            touch: full_bidi,
             // Safari's driver takes an authenticator and then answers no ceremony
             // with it; minidriver has no such command.
             virtual_authenticators: match engine {

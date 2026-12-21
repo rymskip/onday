@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::channel::{answered, is_unanswered};
 use crate::frame::Frame;
 use crate::keys::parse_chord;
 use crate::page::{
@@ -132,6 +133,15 @@ impl Aim {
             top: self.top,
         })
     }
+
+    fn point(&self) -> ClickPoint<'_> {
+        let (horizontal, vertical) = self.local;
+        ClickPoint {
+            origin: self.origin(),
+            horizontal,
+            vertical,
+        }
+    }
 }
 
 /// Why an element is not actionable yet.
@@ -176,6 +186,7 @@ const RETRY_WAITS: [Duration; 5] = [
 #[derive(Debug, Clone, Copy)]
 enum Guard {
     Hover,
+    Tap,
     Mouse,
     /// Only the aimed point is checked: the dragged element often stays under
     /// the cursor through the drop.
@@ -186,6 +197,7 @@ impl Guard {
     fn kind(self) -> &'static str {
         match self {
             Self::Hover => "hover",
+            Self::Tap => "tap",
             Self::Mouse => "mouse",
             Self::Drop => "drag",
         }
@@ -202,6 +214,29 @@ struct Pointer {
     /// Whether a hit on the label bound to the target counts: onday's typing
     /// click only, with no Playwright counterpart.
     follow_label: bool,
+}
+
+/// What a pointer action does once it is aimed.
+#[derive(Debug, Clone)]
+enum Gesture {
+    Click {
+        button: MouseButton,
+        count: u32,
+        /// Key values held down around the click.
+        modifiers: Vec<String>,
+    },
+    Hover,
+    Tap,
+}
+
+impl Gesture {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Hover => "hover",
+            Self::Tap => "tap",
+        }
+    }
 }
 
 /// Why a pointer action's attempts were abandoned, each reason once and in
@@ -238,6 +273,19 @@ struct Checks {
     enabled: bool,
     hit: bool,
     force: bool,
+}
+
+/// How long past its timeout a wait, or an action still looking for its element,
+/// lets the browser answer the last question.
+const LAST_ANSWER: Duration = Duration::from_secs(5);
+
+/// Where a selector led.
+pub(crate) struct Search {
+    /// The documents it was searched in, from the top one down.
+    pub(crate) frames: Vec<Frame>,
+    /// The part of it searched for in the last of them.
+    pub(crate) rest: String,
+    pub(crate) elements: Vec<ElementRef>,
 }
 
 /// A selector bound to a page. Nothing is resolved until an action or query runs.
@@ -331,7 +379,12 @@ impl Locator {
 
     /// Every match, following the selector into frames as it steps through them.
     async fn resolve_all(&self) -> Result<Vec<ElementRef>> {
+        Ok(self.search().await?.elements)
+    }
+
+    pub(crate) async fn search(&self) -> Result<Search> {
         let mut frame = Frame::top();
+        let mut searched = vec![frame.clone()];
         let mut selector = self.selector.clone();
         loop {
             let resolution = self
@@ -340,7 +393,13 @@ impl Locator {
                 .await
                 .with_context(|| format!("resolve {}", self.selector))?;
             match resolution {
-                Resolution::Elements(elements) => return Ok(elements),
+                Resolution::Elements(elements) => {
+                    return Ok(Search {
+                        frames: searched,
+                        rest: selector,
+                        elements,
+                    });
+                }
                 Resolution::Enter { mut frames, rest } => {
                     if frames.len() > 1 {
                         let mut matches = Vec::new();
@@ -362,6 +421,7 @@ impl Locator {
                     selector = rest;
                 }
             }
+            searched.push(frame.clone());
         }
     }
 
@@ -398,6 +458,10 @@ impl Locator {
 
     /// Wait for exactly one match.
     async fn wait_one(&self, timeout: Duration) -> Result<ElementRef> {
+        self.bounded(timeout, self.poll_one(timeout)).await
+    }
+
+    async fn poll_one(&self, timeout: Duration) -> Result<ElementRef> {
         let start = Instant::now();
         let mut gap = Backoff::FAST.start;
         loop {
@@ -415,7 +479,7 @@ impl Locator {
         }
     }
 
-    fn timeout(&self, explicit: Option<Duration>) -> Duration {
+    pub(crate) fn timeout(&self, explicit: Option<Duration>) -> Duration {
         explicit
             .or(self.timeout)
             .unwrap_or_else(|| self.page.default_timeout())
@@ -424,6 +488,16 @@ impl Locator {
     /// Resolve, scroll, and wait until the element is settled and would receive a
     /// pointer event at its centre.
     async fn actionable(&self, action: &str, checks: Checks, timeout: Duration) -> Result<Aim> {
+        self.bounded(timeout, self.poll_actionable(action, checks, timeout))
+            .await
+    }
+
+    async fn poll_actionable(
+        &self,
+        action: &str,
+        checks: Checks,
+        timeout: Duration,
+    ) -> Result<Aim> {
         let start = Instant::now();
         let hover = self
             .page
@@ -579,23 +653,26 @@ impl Locator {
         Ok(())
     }
 
-    /// One attempt as Playwright's `_performPointerAction`, up to the input: the
-    /// target stable and visible (and enabled), scrolled with this attempt's
-    /// alignment, its clickable point found, the hit there checked and the
-    /// page's guard raised.
     /// One attempt at aiming, where an error is another reason to try again:
     /// as Playwright's retry loop does, only a strictness violation or a
     /// browser that is gone ends the action. A frame that replaces its
     /// document while the action resolves into it, as a card-field iframe does
-    /// while it starts, is retried until the action's timeout.
-    async fn aim_pointer(&self, pointer: Pointer, retry: usize) -> Result<Attempt> {
-        match self.aim_pointer_once(pointer, retry).await {
+    /// while it starts, is retried until the action's timeout, `left` from now.
+    async fn aim_pointer(&self, pointer: Pointer, retry: usize, left: Duration) -> Result<Attempt> {
+        match self
+            .bounded(left, self.aim_pointer_once(pointer, retry))
+            .await
+        {
             Ok(attempt) => Ok(attempt),
             Err(error) if is_strictness(&error) || is_browser_gone(&error) => Err(error),
             Err(error) => Ok(Attempt::Retry(format!("{error:#}"))),
         }
     }
 
+    /// One attempt as Playwright's `_performPointerAction`, up to the input: the
+    /// target stable and visible (and enabled), scrolled with this attempt's
+    /// alignment, its clickable point found, the hit there checked and the
+    /// page's guard raised.
     async fn aim_pointer_once(&self, pointer: Pointer, retry: usize) -> Result<Attempt> {
         let Some(element) = self.resolve_strict().await? else {
             return Ok(Attempt::Retry("no element matches".to_string()));
@@ -695,6 +772,15 @@ impl Locator {
         }
     }
 
+    /// [`Self::lift_guard`] once `input` ran, unless the browser left the input
+    /// unanswered, as it would leave this question.
+    async fn missed(&self, input: &Result<()>, aim: &Aim, pointer: Pointer) -> Option<String> {
+        if input.as_ref().is_err_and(is_unanswered) {
+            return None;
+        }
+        self.lift_guard(aim, pointer).await
+    }
+
     // ── actions ────────────────────────────────────────────────────────────
 
     pub async fn click(&self) -> Result<()> {
@@ -710,8 +796,6 @@ impl Locator {
     }
 
     pub async fn click_with(&self, options: ClickOptions) -> Result<()> {
-        let timeout = self.timeout(options.timeout);
-        let started = Instant::now();
         let modifiers = options
             .modifiers
             .iter()
@@ -723,86 +807,96 @@ impl Locator {
             guard: Guard::Mouse,
             follow_label: false,
         };
-        let mut last = AttemptLog::default();
-        for retry in 0.. {
-            self.before_attempt("click", retry, started, timeout, &last)
-                .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
-                Attempt::Aimed(aim) => aim,
-                Attempt::Retry(why) => {
-                    last.record(why);
-                    continue;
-                }
-            };
-            let (horizontal, vertical) = aim.local;
-            let clicked = self
-                .page
-                .click_at(
-                    ClickPoint {
-                        origin: aim.origin(),
-                        horizontal,
-                        vertical,
-                    },
-                    options.button,
-                    options.click_count.max(1),
-                    &modifiers,
-                )
-                .await;
-            let missed = self.lift_guard(&aim, pointer).await;
-            if let Err(failure) = &clicked
-                && is_target_replaced(failure)
-            {
-                last.record(format!("{failure:#}"));
-                continue;
-            }
-            clicked.with_context(|| format!("click {}", self.selector))?;
-            match missed {
-                None => return Ok(()),
-                Some(why) => last.record(why),
-            }
-        }
-        bail!("click {}: {last}", self.selector)
+        let gesture = Gesture::Click {
+            button: options.button,
+            count: options.click_count.max(1),
+            modifiers,
+        };
+        self.retry_pointer(&gesture, self.timeout(options.timeout), pointer)
+            .await
     }
 
     pub async fn hover(&self) -> Result<()> {
-        let timeout = self.timeout(None);
-        let started = Instant::now();
         let pointer = Pointer {
             enabled: false,
             force: false,
             guard: Guard::Hover,
             follow_label: false,
         };
+        self.retry_pointer(&Gesture::Hover, self.timeout(None), pointer)
+            .await
+    }
+
+    /// Tap the element with one finger, where
+    /// [`Coverage::touch`](crate::Coverage::touch) allows it.
+    pub async fn tap(&self) -> Result<()> {
+        let pointer = Pointer {
+            enabled: true,
+            force: false,
+            guard: Guard::Tap,
+            follow_label: false,
+        };
+        self.retry_pointer(&Gesture::Tap, self.timeout(None), pointer)
+            .await
+    }
+
+    async fn perform(&self, gesture: &Gesture, aim: &Aim) -> Result<()> {
+        match gesture {
+            Gesture::Click {
+                button,
+                count,
+                modifiers,
+            } => {
+                self.page
+                    .click_at(aim.point(), *button, *count, modifiers)
+                    .await
+            }
+            Gesture::Hover => {
+                self.page
+                    .pointer(aim.origin(), vec![pointer_move(aim.local)])
+                    .await
+            }
+            Gesture::Tap => self.page.tap_at(aim.point()).await,
+        }
+    }
+
+    /// Aim and perform `gesture` until it lands on the target, as Playwright's
+    /// `_retryPointerAction` does.
+    async fn retry_pointer(
+        &self,
+        gesture: &Gesture,
+        timeout: Duration,
+        pointer: Pointer,
+    ) -> Result<()> {
+        let action = gesture.name();
+        let started = Instant::now();
         let mut last = AttemptLog::default();
         for retry in 0.. {
-            self.before_attempt("hover", retry, started, timeout, &last)
+            self.before_attempt(action, retry, started, timeout, &last)
                 .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            let aim = match self.aim_pointer(pointer, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
                     continue;
                 }
             };
-            let (horizontal, vertical) = aim.local;
-            let moved = self
-                .page
-                .pointer(aim.origin(), vec![pointer_move((horizontal, vertical))])
-                .await;
-            let missed = self.lift_guard(&aim, pointer).await;
-            if let Err(failure) = &moved
+            let performed = self.perform(gesture, &aim).await;
+            let missed = self.missed(&performed, &aim, pointer).await;
+            if let Err(failure) = &performed
                 && is_target_replaced(failure)
             {
                 last.record(format!("{failure:#}"));
                 continue;
             }
-            moved.with_context(|| format!("hover {}", self.selector))?;
+            performed.with_context(|| format!("{action} {}", self.selector))?;
             match missed {
                 None => return Ok(()),
                 Some(why) => last.record(why),
             }
         }
-        bail!("hover {}: {last}", self.selector)
+        bail!("{action} {}: {last}", self.selector)
     }
 
     /// Replace the element's value with `text`, typing it as key events.
@@ -873,7 +967,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("type into", retry, start, timeout, &last)
                 .await?;
-            let aim = match self.aim_pointer(pointer, retry).await? {
+            let left = timeout.saturating_sub(start.elapsed());
+            let aim = match self.aim_pointer(pointer, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
@@ -882,21 +977,11 @@ impl Locator {
             };
             let before = self.typing_state(timeout).await?;
             before.ensure_typable(&self.selector)?;
-            let (horizontal, vertical) = aim.local;
             let clicked = self
                 .page
-                .click_at(
-                    ClickPoint {
-                        origin: aim.origin(),
-                        horizontal,
-                        vertical,
-                    },
-                    MouseButton::Left,
-                    1,
-                    &[],
-                )
+                .click_at(aim.point(), MouseButton::Left, 1, &[])
                 .await;
-            let missed = self.lift_guard(&aim, pointer).await;
+            let missed = self.missed(&clicked, &aim, pointer).await;
             clicked.with_context(|| format!("pointer click on {}", self.selector))?;
             if let Some(why) = missed {
                 last.record(why);
@@ -1109,7 +1194,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("drag", retry, started, timeout, &last)
                 .await?;
-            let from = match self.aim_pointer(press, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            let from = match self.aim_pointer(press, retry, left).await? {
                 Attempt::Aimed(aim) => aim,
                 Attempt::Retry(why) => {
                     last.record(why);
@@ -1213,7 +1299,8 @@ impl Locator {
         for retry in 0.. {
             self.before_attempt("drop onto", retry, started, timeout, &last)
                 .await?;
-            match self.aim_pointer(drop, retry).await? {
+            let left = timeout.saturating_sub(started.elapsed());
+            match self.aim_pointer(drop, retry, left).await? {
                 Attempt::Aimed(aim) => {
                     self.lift_guard(&aim, drop).await;
                     return Ok(aim);
@@ -1448,6 +1535,29 @@ impl Locator {
     /// Wait for the element to reach `state`.
     pub async fn wait_for(&self, state: ElementState) -> Result<()> {
         let timeout = self.timeout(None);
+        self.bounded(timeout, self.poll_for(state, timeout)).await
+    }
+
+    /// Give up on `work`, which ends by itself at `timeout`, when a browser that
+    /// has stopped answering keeps it from doing so.
+    pub(crate) fn bounded<Outcome>(
+        &self,
+        timeout: Duration,
+        work: impl Future<Output = Result<Outcome>>,
+    ) -> impl Future<Output = Result<Outcome>> {
+        let work = answered(timeout.saturating_add(LAST_ANSWER), work);
+        async move {
+            work.await.map_err(|error| {
+                if is_unanswered(&error) {
+                    error.context(format!("waiting for {}", self.selector))
+                } else {
+                    error
+                }
+            })
+        }
+    }
+
+    async fn poll_for(&self, state: ElementState, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         let mut gap = Backoff::FAST.start;
         loop {
@@ -1505,7 +1615,7 @@ fn is_target_replaced(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
-fn is_browser_gone(error: &anyhow::Error) -> bool {
+pub(crate) fn is_browser_gone(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::channel::BrowserGone>()
         .is_some()

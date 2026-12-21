@@ -35,8 +35,10 @@ const LOCKED: &str = include_str!("fixture/locked.html");
 const LOCKED_SHELL: &str = include_str!("fixture/locked-shell.html");
 const LOCKED_SHELL_FRAME: &str = include_str!("fixture/locked-shell-frame.html");
 const RESTART_FRAME: &str = include_str!("fixture/restart-frame.html");
+const TOUCH: &str = include_str!("fixture/touch.html");
 const CARDS: &str = include_str!("fixture/cards.html");
 const CARD_FRAME: &str = include_str!("fixture/card-frame.html");
+const FREEZE: &str = include_str!("fixture/freeze.html");
 
 /// The fixture served from `127.0.0.1`, embedding a frame served from `localhost`: a
 /// different site, so the browser treats that frame as cross-origin.
@@ -99,6 +101,7 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
             let (status, kind, body) = match page {
                 "/" => ("200 OK", "text/html; charset=utf-8", index.to_string()),
                 "/restart" => ("200 OK", "text/html; charset=utf-8", RESTART.to_string()),
+                "/freeze" => ("200 OK", "text/html; charset=utf-8", FREEZE.to_string()),
                 "/reveal" => ("200 OK", "text/html; charset=utf-8", REVEAL.to_string()),
                 "/locked" => ("200 OK", "text/html; charset=utf-8", LOCKED.to_string()),
                 "/locked-shell" => ("200 OK", "text/html; charset=utf-8", LOCKED_SHELL.to_string()),
@@ -133,6 +136,11 @@ async fn accept(listener: tokio::net::TcpListener, index: Arc<String>, remote_or
                     RESTART_FRAME.to_string(),
                 ),
                 "/second" | "/slow-page" => ("200 OK", "text/html; charset=utf-8", SECOND.to_string()),
+                "/touch" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    TOUCH.replace("__TOUCH_ORIGIN__", &remote_origin),
+                ),
                 "/frame" => ("200 OK", "text/html; charset=utf-8", FRAME.to_string()),
                 "/shot" => ("200 OK", "text/html; charset=utf-8", SHOT.to_string()),
                 "/tall" => ("200 OK", "text/html; charset=utf-8", TALL.to_string()),
@@ -514,10 +522,14 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         "the pad saw {stroke:?} for a three-point stroke"
     );
     // A page reaches its sibling tabs through its own context.
+    // Extensions open tabs of their own in Safari, so the page may not be alone.
+    let before = page.context().pages().await?.len();
     let sibling = page.context().new_page().await?;
     let open = page.context().pages().await?;
     ensure!(
-        open.len() == 2 && open.contains(&page) && open.contains(&sibling),
+        open.len().checked_sub(before) == Some(1)
+            && open.contains(&page)
+            && open.contains(&sibling),
         "a tab opened from the page's context is not listed beside it"
     );
     // Each tab takes a virtual authenticator of its own.
@@ -576,6 +588,19 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
         page_scroll_after == page_scroll,
         "the wheel over the scroller moved the page from {page_scroll} to {page_scroll_after}"
     );
+    // Without a point of its own the wheel turns where the mouse was last moved.
+    let scrolled: i64 = page
+        .evaluate("(() => { const box = document.getElementById('scroller'); box.scrollTop = 0; return box.scrollTop; })()")
+        .await?;
+    ensure!(scrolled == 0, "the scroller did not go back to its top");
+    page.locator("#scroller").hover().await?;
+    page.mouse().wheel(0, 120).await?;
+    page.wait_for_function(
+        "document.getElementById('scroller').scrollTop > 0",
+        Duration::from_secs(5),
+    )
+    .await
+    .context("the wheel did not turn over the hovered scroller")?;
     typing(&page).await?;
 
     // Snapshot refs.
@@ -747,7 +772,7 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
     // frame is the wrapper and the caller is further down the stack.
     page.evaluate::<bool>(
         "(() => { const forward = (...args) => console.warn(...args); \
-         function report() { forward('late warning'); } report(); return true; })()",
+         function report() { forward('late warning', { field: 'name', tries: [2] }); } report(); return true; })()",
     )
     .await?;
     let settled = onday::poll_until(
@@ -798,6 +823,10 @@ async fn exercise(browser: &Browser, base: &str) -> Result<()> {
             .iter()
             .find(|message| message.text.contains("late warning"))
             .context("the late warning is in the console")?;
+        ensure!(
+            late.text.ends_with(r#"{"field":"name","tries":[2]}"#),
+            "the warning says what the object it was given holds: {late:?}"
+        );
         // Firefox sends only the top-most frame for a console warning
         // (Bugzilla 1944136); Chromium sends the whole stack.
         let frames = if browser.engine() == Engine::Firefox {
@@ -939,6 +968,51 @@ async fn network_idle(browser: &Browser, page: &Page, base: &str) -> Result<()> 
         .await
         .context("the page never went idle after its fetch answered")?;
     Ok(())
+}
+
+/// A tap reaches the element as touch input and activates it, in the page and
+/// in frames of either origin; a session without touch refuses.
+async fn taps(page: &Page, base: &str, touch: bool) -> Result<()> {
+    page.goto(&format!("{base}/touch"), WaitUntil::Load).await?;
+    if !touch {
+        let refused = page
+            .locator("#target")
+            .tap()
+            .await
+            .err()
+            .context("a session without touch input tapped")?;
+        ensure!(
+            format!("{refused:#}").contains("has no touch input"),
+            "unexpected refusal of a tap: {refused:#}"
+        );
+        return Ok(());
+    }
+    for prefix in ["", "iframe[title=Same] >> ", "iframe[title=Remote] >> "] {
+        let tapped = async {
+            page.locator(format!("{prefix}#target")).tap().await?;
+            expect(&page.locator(format!("{prefix}#log")))
+                .to_have_text("pointerdown:touch touchstart pointerup:touch touchend click")
+                .await
+        }
+        .await;
+        tapped.with_context(|| format!("tap {prefix}#target"))?;
+    }
+    let target = page.locator("#second").bounding_box().await?;
+    page.touchscreen()
+        .tap(
+            target.left.saturating_add(target.width / 2),
+            target.top.saturating_add(target.height / 2),
+        )
+        .await?;
+    expect(&page.locator("#second"))
+        .to_have_text("clicked")
+        .await?;
+    // Something lying over the target would take the touch, so the tap waits
+    // until the page has removed it.
+    page.locator("#covered").tap().await?;
+    expect(&page.locator("#covered"))
+        .to_have_text("clicked")
+        .await
 }
 
 /// `goto` settles on wherever a redirect lands, not on the URL it was given.
@@ -1481,6 +1555,54 @@ async fn firefox_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
 #[ignore = "needs WebKit's minidriver; run with --ignored"]
 async fn webkit_clicks_in_a_tab_behind_over_bidi() -> Result<()> {
     click_in_a_tab_behind(Engine::Webkit).await
+}
+
+/// A tab the page opens comes to the front without onday choosing it, and
+/// clicks and keys still reach the page behind it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_reaches_a_page_behind_its_popup() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    let reached = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        page.goto(&base, WaitUntil::Load).await?;
+        page.evaluate::<bool>(
+            "(() => { document.body.insertAdjacentHTML('afterbegin', \
+             '<button id=opens>Open</button><input id=typed>'); \
+             document.getElementById('opens').onclick = () => window.open('/touch'); return true; })()",
+        )
+        .await?;
+        let popup = async || -> Result<()> {
+            page.locator("#opens").click().await?;
+            page.wait_for_function(
+                "document.visibilityState === 'hidden'",
+                Duration::from_secs(5),
+            )
+            .await
+            .context("the popup did not come to the front")
+        };
+        popup().await?;
+        page.get_by_test_id("increment").click().await?;
+        popup().await?;
+        page.evaluate::<bool>("(document.getElementById('typed').focus(), true)")
+            .await?;
+        page.keyboard().type_text("ab").await?;
+        expect(&page.locator("#typed")).to_have_value("ab").await?;
+        expect(&page.get_by_test_id("count"))
+            .to_have_text("1")
+            .await
+    }
+    .await;
+    let closed = browser.close().await;
+    reached?;
+    closed
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2297,4 +2419,159 @@ async fn webkit_keeps_host_cookies_over_bidi() -> Result<()> {
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_keeps_host_cookies_over_classic() -> Result<()> {
     host_cookies_stay_on_their_host(Engine::Safari).await
+}
+
+async fn tap_everywhere(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let tapped = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.set_default_timeout(Duration::from_secs(10));
+        taps(&page, &base, browser.coverage().touch).await
+    }
+    .await;
+    let closed = browser.close().await;
+    tapped?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_taps_over_bidi() -> Result<()> {
+    tap_everywhere(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_taps_over_bidi() -> Result<()> {
+    tap_everywhere(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_refuses_a_tap() -> Result<()> {
+    tap_everywhere(Engine::Webkit).await
+}
+
+/// An action on a page too busy to answer ends soon after its timeout without
+/// touching the page, and one that froze it mid-click ends with that click.
+async fn actions_on_a_frozen_page(engine: Engine) -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(engine)).await?;
+    let gave_up = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/freeze"), WaitUntil::Load)
+            .await?;
+        page.set_default_timeout(Duration::from_secs(1));
+        page.evaluate::<bool>("window.freeze(24000)").await?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let press = page.locator("#press");
+        let name = page.locator("#name");
+        unanswered("click", Duration::from_secs(8), press.click()).await?;
+        unanswered("fill", Duration::from_secs(8), name.fill("Ada")).await?;
+        unanswered("read", Duration::from_secs(8), press.inner_text()).await?;
+
+        page.set_default_timeout(Duration::from_secs(20));
+        press.click().await.context("click once the page answers")?;
+        let presses = page.locator("#presses").inner_text().await?;
+        ensure!(presses == "1", "{presses} presses landed instead of 1");
+        ensure!(
+            name.input_value().await?.is_empty(),
+            "the abandoned fill was typed"
+        );
+
+        let stall = page.locator("#stall");
+        unanswered("stall", Duration::from_secs(36), stall.click()).await
+    }
+    .await;
+    let closed = browser.close().await;
+    gave_up?;
+    closed
+}
+
+/// Require `action` to fail within `limit` because the browser did not answer.
+async fn unanswered<Outcome>(
+    what: &str,
+    limit: Duration,
+    action: impl Future<Output = Result<Outcome>>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let error = action
+        .await
+        .err()
+        .with_context(|| format!("{what} succeeded on a frozen page"))?;
+    let took = started.elapsed();
+    eprintln!("{what} gave up after {took:?}: {error:#}");
+    ensure!(
+        format!("{error:#}").contains("the browser did not answer") && took < limit,
+        "{what} ended after {took:?}: {error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Chromium).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Firefox).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a WebKit build's minidriver or WebKitGTK; run with --ignored"]
+async fn webkit_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Webkit).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_gives_up_on_a_frozen_page() -> Result<()> {
+    actions_on_a_frozen_page(Engine::Safari).await
+}
+
+/// Text that takes Safari longer to type than one command may take.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_types_a_long_text() -> Result<()> {
+    install_tracing();
+    let base = serve().await?;
+    let browser = Browser::launch(launch_options(Engine::Safari)).await?;
+    let typed = async {
+        let page = browser
+            .default_context(ContextOptions::default())
+            .await?
+            .page()
+            .await?;
+        page.goto(&format!("{base}/freeze"), WaitUntil::Load)
+            .await?;
+        let text = "onday ".repeat(600);
+        let name = page.locator("#name");
+        name.fill(&text).await?;
+        let held = name.input_value().await?;
+        ensure!(
+            held == text,
+            "{} of {} characters landed",
+            held.len(),
+            text.len()
+        );
+        Ok(())
+    }
+    .await;
+    let closed = browser.close().await;
+    typed?;
+    closed
 }

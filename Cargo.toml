@@ -3,28 +3,29 @@ resolver = "3"
 members = ["crates/onday", "crates/onday_mcp"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/rymskip/onday"
 
 [workspace.dependencies]
-onday = { path = "crates/onday", version = "0.7.0" }
+onday = { path = "crates/onday", version = "0.8.0" }
 anyhow = "1.0"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 http = "1"
 png = "0.18.1"
-rmcp = { version = "3.8.0", features = ["server", "transport-io"] }
+rmcp = { version = "3.9.0", features = ["server", "transport-io"] }
 schemars = "1.0"
 dirs = "7.0.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thirtyfour = { version = "0.38.3", features = ["bidi"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.30"
+tokio = { version = "1.53.3", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

@@ -6,17 +6,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use onday::{Browser, BrowserContext, ContextOptions, Page};
 
-/// A tab by the context it is in, a named container or the default, and its
-/// place among that context's tabs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TabRef {
-    pub(crate) container: Option<String>,
-    pub(crate) index: usize,
-}
-
-/// One tab as listed.
+/// One tab as listed, with the named container it is in, if any.
 pub(crate) struct Tab {
-    pub(crate) at: TabRef,
+    pub(crate) container: Option<String>,
     pub(crate) page: Page,
 }
 
@@ -24,21 +16,28 @@ pub(crate) struct Tabs {
     default: BrowserContext,
     containers: BTreeMap<String, BrowserContext>,
     options: ContextOptions,
-    pub(crate) current: TabRef,
+    /// Kept as the tab itself: browsers list tabs in any order, and pages and
+    /// extensions open and close them too, so its place in the list can change.
+    current: Tab,
 }
 
 impl Tabs {
-    /// `options` is what a container is opened with, as the default context was.
-    pub(crate) fn new(default: BrowserContext, options: ContextOptions) -> Self {
+    /// Starts on `page`, a tab of `default`. `options` is what a container is
+    /// opened with, as the default context was.
+    pub(crate) fn new(default: BrowserContext, options: ContextOptions, page: Page) -> Self {
         Tabs {
             default,
             containers: BTreeMap::new(),
             options,
-            current: TabRef {
+            current: Tab {
                 container: None,
-                index: 0,
+                page,
             },
         }
+    }
+
+    pub(crate) fn is_current(&self, tab: &Tab) -> bool {
+        self.current.page == tab.page
     }
 
     fn context(&self, container: Option<&str>) -> Result<&BrowserContext> {
@@ -60,12 +59,9 @@ impl Tabs {
                 .map(|(name, context)| (Some(name.clone()), context)),
         );
         for (container, context) in contexts {
-            for (index, page) in context.pages().await?.into_iter().enumerate() {
+            for page in context.pages().await? {
                 tabs.push(Tab {
-                    at: TabRef {
-                        container: container.clone(),
-                        index,
-                    },
+                    container: container.clone(),
                     page,
                 });
             }
@@ -76,30 +72,25 @@ impl Tabs {
     /// The current tab. A closed one gives way to the last tab of its
     /// context, then to the default context's; `None` when that has none.
     pub(crate) async fn current_page(&mut self) -> Result<Option<Page>> {
-        let pages = match self.context(self.current.container.as_deref()) {
-            Ok(context) => context.pages().await?,
-            Err(_) => Vec::new(),
-        };
-        if let Some(page) = pages.get(self.current.index) {
-            return Ok(Some(page.clone()));
+        let pages = self
+            .context(self.current.container.as_deref())?
+            .pages()
+            .await?;
+        if pages.contains(&self.current.page) {
+            return Ok(Some(self.current.page.clone()));
         }
         if let Some(last) = pages.last() {
-            self.current.index = pages.len().saturating_sub(1);
+            self.current.page = last.clone();
             return Ok(Some(last.clone()));
         }
-        let pages = self.default.pages().await?;
-        let Some(last) = pages.last() else {
-            self.current = TabRef {
-                container: None,
-                index: 0,
-            };
+        let Some(last) = self.default.pages().await?.pop() else {
             return Ok(None);
         };
-        self.current = TabRef {
+        self.current = Tab {
             container: None,
-            index: pages.len().saturating_sub(1),
+            page: last.clone(),
         };
-        Ok(Some(last.clone()))
+        Ok(Some(last))
     }
 
     /// A new tab in `container`, or the default context, made current. A
@@ -118,42 +109,42 @@ impl Tabs {
                 .with_context(|| format!("create container {name:?}"))?;
             self.containers.insert(name.to_string(), context);
         }
-        let context = self.context(container)?;
-        let page = context.new_page().await?;
-        self.current = TabRef {
+        let page = self.context(container)?.new_page().await?;
+        self.current = Tab {
             container: container.map(str::to_string),
-            index: context.pages().await?.len().saturating_sub(1),
+            page: page.clone(),
         };
         Ok(page)
     }
 
     /// The tab listed at `position`, made current.
     pub(crate) async fn select(&mut self, position: usize) -> Result<Page> {
-        let tab = self.at(position).await?;
-        self.current = tab.at;
-        Ok(tab.page)
+        self.current = self.at(position).await?;
+        Ok(self.current.page.clone())
     }
 
-    /// Close the tab listed at `position`, or the current one.
+    /// Close the tab listed at `position`, or the current one. The tab listed
+    /// before a closed current one in its context, or else after it, is current next.
     pub(crate) async fn close(&mut self, position: Option<usize>) -> Result<()> {
-        let tab = match position {
-            Some(position) => self.at(position).await?.at,
-            None => self.current.clone(),
+        let page = match position {
+            Some(position) => self.at(position).await?.page,
+            None => self.current.page.clone(),
         };
-        let pages = self.context(tab.container.as_deref())?.pages().await?;
-        let page = pages.get(tab.index).with_context(|| {
-            format!(
-                "no tab {} in {}",
-                tab.index,
-                label(tab.container.as_deref())
-            )
-        })?;
+        let mut neighbour = None;
+        if page == self.current.page {
+            let pages = self
+                .context(self.current.container.as_deref())?
+                .pages()
+                .await?;
+            let place = pages.iter().position(|open| *open == page);
+            neighbour = place.and_then(|place| {
+                let next = place.checked_sub(1).or_else(|| place.checked_add(1))?;
+                pages.get(next).cloned()
+            });
+        }
         page.close().await?;
-        if self.current.container == tab.container
-            && self.current.index >= tab.index
-            && self.current.index > 0
-        {
-            self.current.index = self.current.index.saturating_sub(1);
+        if let Some(neighbour) = neighbour {
+            self.current.page = neighbour;
         }
         Ok(())
     }
@@ -167,19 +158,11 @@ impl Tabs {
     }
 }
 
-/// How a listing names a tab's context.
-pub(crate) fn label(container: Option<&str>) -> String {
-    container.map_or_else(
-        || "the default context".to_string(),
-        |name| format!("container {name:?}"),
-    )
-}
-
 /// One listing line: the marker for the current tab, its position, its
 /// container when it has one, and its URL.
-pub(crate) fn line(current: bool, position: usize, at: &TabRef, url: &str) -> String {
+pub(crate) fn line(current: bool, position: usize, container: Option<&str>, url: &str) -> String {
     let marker = if current { "*" } else { " " };
-    match &at.container {
+    match container {
         Some(name) => format!("{marker} {position} [{name}]: {url}"),
         None => format!("{marker} {position}: {url}"),
     }
@@ -187,32 +170,18 @@ pub(crate) fn line(current: bool, position: usize, at: &TabRef, url: &str) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::{TabRef, label, line};
+    use super::line;
 
     #[test]
     fn a_tab_in_a_container_is_listed_with_its_name() {
-        let at = TabRef {
-            container: Some("karen".to_string()),
-            index: 0,
-        };
         assert_eq!(
-            line(true, 2, &at, "https://a.test/"),
+            line(true, 2, Some("karen"), "https://a.test/"),
             "* 2 [karen]: https://a.test/"
         );
     }
 
     #[test]
     fn a_default_tab_is_listed_without_a_name() {
-        let at = TabRef {
-            container: None,
-            index: 1,
-        };
-        assert_eq!(line(false, 1, &at, "about:blank"), "  1: about:blank");
-    }
-
-    #[test]
-    fn an_error_names_the_context_it_looked_in() {
-        assert_eq!(label(None), "the default context");
-        assert_eq!(label(Some("karen")), "container \"karen\"");
+        assert_eq!(line(false, 1, None, "about:blank"), "  1: about:blank");
     }
 }

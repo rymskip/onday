@@ -24,7 +24,7 @@ use thirtyfour::{WebDriver, WebElement, WindowHandle};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::channel::BidiChannel;
+use crate::channel::{BidiChannel, classic, is_unanswered};
 use crate::context::{BrowserContext, ContextInner};
 use crate::cookie::Cookie;
 use crate::engine::Engine;
@@ -42,8 +42,8 @@ use crate::navigation::NavigationWatch;
 use crate::poll::{Backoff, poll_until};
 use crate::proto::{
     CallFunction, CallResult, CaptureScreenshot, CdpMethod, GetCdpSession, KeyAction, LocalValue,
-    PerformActions, PointerAction, PointerParameters, RemoteValue, ScreenshotClip, SendCdpCommand,
-    SetFiles, SharedRef, SourceActions, WheelAction,
+    PerformActions, PointerAction, PointerKind, PointerParameters, RemoteValue, ScreenshotClip,
+    SendCdpCommand, SetFiles, SharedRef, SourceActions, WheelAction,
 };
 use crate::route::RouteHandler;
 use crate::shot::{PixelEdges, crop};
@@ -114,6 +114,17 @@ impl PointerOrigin<'_> {
         match self {
             PointerOrigin::Viewport => Frame::top(),
             PointerOrigin::Element(anchor) => anchor.element.frame.clone(),
+        }
+    }
+
+    /// `actions`, measured from this origin, in the top-level viewport.
+    fn to_top_level(self, actions: Vec<PointerAction>) -> Result<Vec<PointerAction>> {
+        match self {
+            PointerOrigin::Viewport => Ok(actions),
+            PointerOrigin::Element(anchor) => actions
+                .into_iter()
+                .map(|action| to_top_level(action, anchor))
+                .collect(),
         }
     }
 }
@@ -388,12 +399,20 @@ pub(crate) struct PageInner {
     /// Whether the driver answers `goog:cdp` commands, learned on first use.
     devtools: OnceLock<bool>,
     timeout: Mutex<Duration>,
+    /// Where the mouse was last moved, in the top-level viewport.
+    mouse: Mutex<(i64, i64)>,
     closed: AtomicBool,
     /// The task draining the page's capture to live receivers (see [`Page::pump_capture`]).
     pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PageInner {
+    fn lock_mouse(&self) -> std::sync::MutexGuard<'_, (i64, i64)> {
+        self.mouse
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn lock_pump(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
         self.pump
             .lock()
@@ -438,6 +457,8 @@ struct CapturedConsole {
     time: u64,
     #[serde(default)]
     leaving: bool,
+    #[serde(default)]
+    uncaught: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,6 +470,8 @@ struct CapturedRequest {
     error: Option<String>,
     duration_ms: u64,
     time: u64,
+    /// `fetch` or `xmlhttprequest`.
+    initiator: String,
     /// The response's headers, as far as the page may read them.
     #[serde(default)]
     headers: Vec<Header>,
@@ -471,6 +494,7 @@ impl Page {
                 sandboxes: Mutex::new(HashMap::new()),
                 devtools: OnceLock::new(),
                 timeout: Mutex::new(DEFAULT_TIMEOUT),
+                mouse: Mutex::new((0, 0)),
                 closed: AtomicBool::new(false),
                 pump: Mutex::new(None),
             }),
@@ -525,8 +549,7 @@ impl Page {
         };
         let mut current = self.context.session.classic_window.lock().await;
         if current.as_ref() != Some(&handle) {
-            self.driver()
-                .switch_to_window(handle.clone())
+            classic(self.driver().switch_to_window(handle.clone()))
                 .await
                 .context("switch the session's window to this tab")?;
             *current = Some(handle);
@@ -575,10 +598,9 @@ impl Page {
         let driver = self.driver_on_tab().await?;
         for cookie in cookies {
             let name = cookie.name.clone();
-            let mut classic = thirtyfour::Cookie::from(cookie);
-            classic.domain = domain.clone();
-            driver
-                .add_cookie(classic)
+            let mut host_cookie = thirtyfour::Cookie::from(cookie);
+            host_cookie.domain = domain.clone();
+            classic(driver.add_cookie(host_cookie))
                 .await
                 .with_context(|| format!("add cookie {name} for this page's host"))?;
         }
@@ -587,9 +609,7 @@ impl Page {
 
     /// Minimize the window this page's tab lives in.
     pub async fn minimize_window(&self) -> Result<()> {
-        self.driver_on_tab()
-            .await?
-            .minimize_window()
+        classic(self.driver_on_tab().await?.minimize_window())
             .await
             .context("minimize the window")
     }
@@ -1075,7 +1095,9 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let url = self.driver().current_url().await.context("read the URL")?;
+                let url = classic(self.driver().current_url())
+                    .await
+                    .context("read the URL")?;
                 drop(window);
                 Ok(url.to_string())
             }
@@ -1697,6 +1719,10 @@ impl Page {
         Mouse { page: self }
     }
 
+    pub fn touchscreen(&self) -> Touchscreen<'_> {
+        Touchscreen { page: self }
+    }
+
     /// Dispatch input over BiDi. A dialog opened by the input blocks the command
     /// until it is answered, so a dialog appearing also counts as completion.
     async fn perform(
@@ -1751,6 +1777,25 @@ impl Page {
             .context("bring the tab forward for input")
     }
 
+    /// Show the tab before Classic input: Safari drops input to a tab behind
+    /// another, as one a page or an extension opened leaves it, without an error.
+    async fn front_for_classic_input(&self) -> Result<()> {
+        let hidden: bool = self
+            .call_json(
+                &Frame::top(),
+                "() => document.visibilityState === 'hidden'",
+                Vec::new(),
+            )
+            .await
+            .context("read whether the tab is shown")?;
+        if hidden {
+            self.bring_to_front()
+                .await
+                .context("bring the tab forward for input")?;
+        }
+        Ok(())
+    }
+
     /// Workaround for a Firefox bug: an event synthesized at a minimized window
     /// may never be confirmed, and the input action waiting on it hangs.
     async fn restore_minimized_window(&self, context: &BrowsingContextId) -> Result<()> {
@@ -1786,7 +1831,7 @@ impl Page {
         Ok(())
     }
 
-    /// Pointer input measured from `origin`. Over BiDi it is sent to the top-level
+    /// Mouse input measured from `origin`. Over BiDi it is sent to the top-level
     /// context, which every engine hit-tests into any frame (Firefox through its
     /// window-level mouse events); Classic sends it to the anchor's frame.
     pub(crate) async fn pointer(
@@ -1794,27 +1839,26 @@ impl Page {
         origin: PointerOrigin<'_>,
         actions: Vec<PointerAction>,
     ) -> Result<()> {
+        let landed = origin
+            .to_top_level(actions.clone())?
+            .into_iter()
+            .rev()
+            .find_map(|action| match action {
+                PointerAction::Move {
+                    horizontal,
+                    vertical,
+                    ..
+                } => Some((horizontal, vertical)),
+                PointerAction::Down { .. } | PointerAction::Up { .. } => None,
+            });
         match &self.inner.target {
             PageTarget::Bidi(_) => {
-                let actions = match origin {
-                    PointerOrigin::Viewport => actions,
-                    PointerOrigin::Element(anchor) => actions
-                        .into_iter()
-                        .map(|action| to_top_level(action, anchor))
-                        .collect::<Result<_>>()?,
-                };
-                self.front_for_window_input().await?;
-                let source = SourceActions::Pointer {
-                    id: "onday-mouse".to_string(),
-                    parameters: PointerParameters {
-                        pointer_type: "mouse",
-                    },
-                    actions,
-                };
-                self.perform(&self.frame_context(&Frame::top()).await?, source, "pointer")
-                    .await
+                let actions = origin.to_top_level(actions)?;
+                self.bidi_pointer(&Frame::top(), PointerKind::Mouse, actions)
+                    .await?
             }
             PageTarget::Classic(_) => {
+                self.front_for_classic_input().await?;
                 let frame = origin.frame();
                 let element = match origin {
                     PointerOrigin::Viewport => None,
@@ -1823,9 +1867,59 @@ impl Page {
                     }
                 };
                 self.in_classic_frame(&frame, || self.classic_pointer(element, actions))
-                    .await
+                    .await?
             }
         }
+        if let Some(landed) = landed {
+            *self.inner.lock_mouse() = landed;
+        }
+        Ok(())
+    }
+
+    /// Pointer input in `frame`'s own viewport.
+    async fn bidi_pointer(
+        &self,
+        frame: &Frame,
+        kind: PointerKind,
+        actions: Vec<PointerAction>,
+    ) -> Result<()> {
+        self.front_for_window_input().await?;
+        let id = match kind {
+            PointerKind::Mouse => "onday-mouse",
+            PointerKind::Touch => "onday-touch",
+        };
+        let source = SourceActions::Pointer {
+            id: id.to_string(),
+            parameters: PointerParameters { pointer_type: kind },
+            actions,
+        };
+        self.perform(&self.frame_context(frame).await?, source, "pointer")
+            .await
+    }
+
+    /// Touch `point` with one finger and lift it again.
+    pub(crate) async fn tap_at(&self, point: ClickPoint<'_>) -> Result<()> {
+        ensure!(
+            self.context.session.coverage.touch,
+            "{} over {} has no touch input",
+            self.context.browser.engine,
+            self.protocol()
+        );
+        let actions = vec![
+            PointerAction::Move {
+                horizontal: point.horizontal,
+                vertical: point.vertical,
+                origin: "viewport",
+            },
+            PointerAction::Down { button: 0 },
+            PointerAction::Up { button: 0 },
+        ];
+        let (frame, actions) = if self.context.browser.engine.keeps_touch_in_its_process() {
+            (point.origin.frame(), actions)
+        } else {
+            (Frame::top(), point.origin.to_top_level(actions)?)
+        };
+        self.bidi_pointer(&frame, PointerKind::Touch, actions).await
     }
 
     /// The element a Classic move is offset from, and its in-view centre: the
@@ -1980,6 +2074,10 @@ impl Page {
             });
         }
         let clicked = self.pointer(origin, actions).await;
+        // A browser that left the click unanswered would leave the keys so too.
+        if clicked.as_ref().is_err_and(is_unanswered) {
+            return clicked;
+        }
         self.keys(
             frame,
             modifiers
@@ -2007,6 +2105,12 @@ impl Page {
                     .await
             }
             PageTarget::Classic(_) => {
+                if actions
+                    .iter()
+                    .any(|action| matches!(action, KeyAction::KeyDown { .. }))
+                {
+                    self.front_for_classic_input().await?;
+                }
                 self.in_classic_frame(frame, || async {
                     let mut chain = self.driver().action_chain();
                     for action in actions {
@@ -2133,9 +2237,7 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let png = self
-                    .driver()
-                    .screenshot_as_png()
+                let png = classic(self.driver().screenshot_as_png())
                     .await
                     .context("take a screenshot")?;
                 drop(window);
@@ -2249,8 +2351,7 @@ impl Page {
             }
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                self.driver()
-                    .set_window_rect(0, 0, width, height)
+                classic(self.driver().set_window_rect(0, 0, width, height))
                     .await
                     .context("size the window")?;
                 drop(window);
@@ -2279,8 +2380,7 @@ impl Page {
             .1
             .checked_add(short_height)
             .context("window height overflows")?;
-        self.driver()
-            .set_window_rect(0, 0, width, height)
+        classic(self.driver().set_window_rect(0, 0, width, height))
             .await
             .context("grow the window to show its whole viewport")?;
         let after = self.window_fit().await?;
@@ -2329,6 +2429,9 @@ impl Page {
                 }
             }
             PageTarget::Classic(_) => {
+                // Forgotten, so that the driver is told to switch, which shows the
+                // tab, even when it is already the one commands go to.
+                *self.context.session.classic_window.lock().await = None;
                 let window = self.classic_window().await?;
                 drop(window);
             }
@@ -2348,22 +2451,18 @@ impl Page {
             }
             PageTarget::Classic(handle) => {
                 let mut current = self.classic_window().await?;
-                self.driver()
-                    .close_window()
+                classic(self.driver().close_window())
                     .await
                     .context("close the window")?;
                 *current = None;
                 drop(current);
-                if let Some(next) = self
-                    .driver()
-                    .windows()
+                if let Some(next) = classic(self.driver().windows())
                     .await
                     .context("list windows")?
                     .into_iter()
                     .find(|other| other != handle)
                 {
-                    self.driver()
-                        .switch_to_window(next)
+                    classic(self.driver().switch_to_window(next))
                         .await
                         .context("switch to a remaining window")?;
                 }
@@ -2390,13 +2489,22 @@ impl Page {
             PageTarget::Bidi(_) => Ok(self.inner.events.dialog()),
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
-                let text = self.driver().get_alert_text().await;
+                let text = classic(self.driver().get_alert_text()).await;
                 drop(window);
-                Ok(text.ok().map(|message| Dialog {
-                    kind: "unknown".to_string(),
-                    message,
-                    default_value: None,
-                }))
+                match text {
+                    Ok(message) => Ok(Some(Dialog {
+                        kind: "unknown".to_string(),
+                        message,
+                        default_value: None,
+                    })),
+                    Err(error) if is_unanswered(&error) => {
+                        Err(error).context("look for an open dialog")
+                    }
+                    Err(error) => {
+                        tracing::trace!("no dialog to read: {error:#}");
+                        Ok(None)
+                    }
+                }
             }
         }
     }
@@ -2419,19 +2527,16 @@ impl Page {
             PageTarget::Classic(_) => {
                 let window = self.classic_window().await?;
                 if let Some(text) = prompt_text {
-                    self.driver()
-                        .send_alert_text(text)
+                    classic(self.driver().send_alert_text(text))
                         .await
                         .context("type into the prompt")?;
                 }
                 if accept {
-                    self.driver()
-                        .accept_alert()
+                    classic(self.driver().accept_alert())
                         .await
                         .context("accept the dialog")?;
                 } else {
-                    self.driver()
-                        .dismiss_alert()
+                    classic(self.driver().dismiss_alert())
                         .await
                         .context("dismiss the dialog")?;
                 }
@@ -2492,6 +2597,7 @@ impl Page {
                 location: None,
                 stack: Vec::new(),
                 leaving: message.leaving,
+                uncaught: message.uncaught,
             });
         }
         for request in drained.network {
@@ -2509,7 +2615,7 @@ impl Page {
                 duration_ms: Some(request.duration_ms),
                 request_headers: Vec::new(),
                 response_headers: request.headers,
-                initiator_type: None,
+                initiator_type: Some(request.initiator),
                 leaving: request.leaving,
             });
         }
@@ -2643,22 +2749,26 @@ impl Page {
                 bail!("frame {} does not belong to a Classic page", frame.prefix)
             }
         };
-        let window = self.classic_window().await?;
-        let mut entered = Ok(());
-        for iframe in path {
-            if let Err(error) = iframe.clone().enter_frame().await {
-                entered = Err(error).with_context(|| format!("enter frame {}", frame.prefix));
-                break;
+        let mut window = self.classic_window().await?;
+        // Unknown while inside a frame, so that after a call dropped there the next
+        // one switches to the window again, which also leaves the frame.
+        let shown = if path.is_empty() { None } else { window.take() };
+        let result = classic(async {
+            for iframe in path {
+                iframe
+                    .clone()
+                    .enter_frame()
+                    .await
+                    .with_context(|| format!("enter frame {}", frame.prefix))?;
             }
+            op().await
+        })
+        .await;
+        if result.as_ref().is_err_and(is_unanswered) {
+            return result;
         }
-        let result = match entered {
-            Ok(()) => op().await,
-            Err(error) => Err(error),
-        };
         if !path.is_empty() {
-            let reset = self
-                .driver()
-                .enter_default_frame()
+            let reset = classic(self.driver().enter_default_frame())
                 .await
                 .context("return to the top document");
             if let Err(error) = reset {
@@ -2670,6 +2780,7 @@ impl Page {
                     }
                 };
             }
+            *window = shown;
         }
         drop(window);
         result
@@ -2684,8 +2795,8 @@ impl Page {
         };
         let mut current = self.context.session.classic_window.lock().await;
         if current.as_ref() != Some(handle) {
-            self.driver()
-                .switch_to_window(handle.clone())
+            *current = None;
+            classic(self.driver().switch_to_window(handle.clone()))
                 .await
                 .context("switch to the page's window")?;
             *current = Some(handle.clone());
@@ -2693,6 +2804,10 @@ impl Page {
         Ok(current)
     }
 }
+
+/// How many characters one command types. Safari takes about 10 ms for each, and
+/// every command has to be answered within its budget.
+const TYPED_PER_COMMAND: usize = 500;
 
 /// Keyboard input to the focused element.
 pub struct Keyboard<'a> {
@@ -2720,20 +2835,24 @@ impl Keyboard<'_> {
 
     /// Type text a character at a time.
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        let actions = text
-            .chars()
-            .flat_map(|character| {
-                [
-                    KeyAction::KeyDown {
-                        value: character.to_string(),
-                    },
-                    KeyAction::KeyUp {
-                        value: character.to_string(),
-                    },
-                ]
-            })
-            .collect();
-        self.page.keys(&self.frame, actions).await
+        let characters: Vec<char> = text.chars().collect();
+        for part in characters.chunks(TYPED_PER_COMMAND) {
+            let actions = part
+                .iter()
+                .flat_map(|character| {
+                    [
+                        KeyAction::KeyDown {
+                            value: character.to_string(),
+                        },
+                        KeyAction::KeyUp {
+                            value: character.to_string(),
+                        },
+                    ]
+                })
+                .collect();
+            self.page.keys(&self.frame, actions).await?;
+        }
+        Ok(())
     }
 
     pub async fn down(&self, key: &str) -> Result<()> {
@@ -2814,8 +2933,13 @@ impl Mouse<'_> {
         self.page.pointer(PointerOrigin::Viewport, actions).await
     }
 
+    /// Turn the wheel where the mouse was last moved, or at the viewport's top
+    /// left corner before it was.
     pub async fn wheel(&self, delta_x: i64, delta_y: i64) -> Result<()> {
-        self.page.wheel(0, 0, delta_x, delta_y).await
+        let (horizontal, vertical) = *self.page.inner.lock_mouse();
+        self.page
+            .wheel(horizontal, vertical, delta_x, delta_y)
+            .await
     }
 
     /// Turn the wheel with the pointer at a viewport point: where the pointer
@@ -2829,6 +2953,27 @@ impl Mouse<'_> {
     ) -> Result<()> {
         self.page
             .wheel(horizontal, vertical, delta_x, delta_y)
+            .await
+    }
+}
+
+/// Touch input in viewport coordinates, where
+/// [`Coverage::touch`](crate::Coverage::touch) allows it.
+pub struct Touchscreen<'a> {
+    page: &'a Page,
+}
+
+impl Touchscreen<'_> {
+    /// Tap a point of the page. In Firefox a point over a frame from another
+    /// site reaches nothing: tap an element of the frame with
+    /// [`Locator::tap`](crate::Locator::tap) instead.
+    pub async fn tap(&self, horizontal: i64, vertical: i64) -> Result<()> {
+        self.page
+            .tap_at(ClickPoint {
+                origin: PointerOrigin::Viewport,
+                horizontal,
+                vertical,
+            })
             .await
     }
 }

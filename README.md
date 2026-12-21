@@ -121,11 +121,25 @@ the server leaves nothing behind in the working directory:
 - `logs/{console,network,driver,mcp}.log`
 - `screenshots/`, `downloads/`, `snapshots/`
 
+Whatever is moved or deleted from the directory while the server runs, all of it
+included, the next browser tool creates again, and the console, network and MCP logs
+carry on there. `driver.log` and the profile come back when the browser is next launched.
+
 The browser window is visible by default; `--headless` (or `ONDAY_HEADLESS`) hides it.
 
 `--session` (or `ONDAY_SESSION`) names the session; otherwise the name is generated. A
 session another live process holds is reported by the first browser tool. Until the
 directory exists, the server logs to stderr.
+
+`browser_wait_for` answers as soon as the outcome is clear. When the page has settled
+without the text or selector it waits for, with nothing in flight and nothing changing
+for 1.5 seconds, it answers without an error that the target is not there and names the
+closest matches. When a fetch or XHR answers 4xx or 5xx, a script throws, or the page
+moves to another origin, it fails and says which. Content a server pushes to a quiet
+page, as over a WebSocket, needs `until_settled: false`, which waits until the timeout.
+Safari hides the requests a page makes while loading, so there a page counts as settled
+only 10 seconds after its navigation began, and the failure of such a request goes unseen.
+In Rust these are `Locator::wait_for_settled` and `Locator::wait_for`.
 
 The tools follow playwright-mcp's names, plus:
 
@@ -135,6 +149,10 @@ The tools follow playwright-mcp's names, plus:
   over, and the other session keeps its original. That session must not be open in
   another process.
 - `browser_route` and `browser_unroute` intercept requests.
+- `browser_mouse_wheel` scrolls by `delta_x` and `delta_y`. With a `ref` or `selector`
+  the pointer goes over that element first, so the scroller under it moves.
+- `browser_tap` taps an element with one finger, in Chromium and Firefox. WebKit and
+  Safari take no touch input from their drivers, and the tool says so.
 - `browser_status` reports the session and the browser's health, without waiting on
   the browser.
 
@@ -149,9 +167,11 @@ Tools that target an element accept a snapshot `ref` or a `selector`.
 
 ```sh
 cargo test                       # unit tests
+cargo deny check advisories      # vulnerable, unsound or yanked dependencies
 ONDAY_CHROMIUM_EXECUTABLE=/path/to/chrome ONDAY_FIREFOX_EXECUTABLE=/path/to/firefox \
 ONDAY_WEBKIT_DRIVER=/path/to/Release/minidriver \
   cargo test -p onday --test browser -- --ignored   # real browsers, BiDi and Classic
+cargo test -p onday_mcp --test tools -- --ignored    # the MCP server's tools, same variables
 ```
 
 The `webkit_` tests need a WebKit build in the drivers directory, `ONDAY_WEBKIT_DRIVER` or WebKitGTK, and `safari_over_classic`

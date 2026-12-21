@@ -9,6 +9,8 @@ use thirtyfour::bidi::{
     UserContextId,
 };
 
+use crate::logged::LoggedValue;
+
 // ── browsingContext ─────────────────────────────────────────────────────────
 
 /// `browsingContext.navigationStarted`. Firefox leaves out the `url` the spec
@@ -213,10 +215,17 @@ pub enum SourceActions {
 #[derive(Debug, Serialize)]
 pub struct PointerParameters {
     #[serde(rename = "pointerType")]
-    pub pointer_type: &'static str,
+    pub pointer_type: PointerKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerKind {
+    Mouse,
+    Touch,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum PointerAction {
     #[serde(rename = "pointerMove")]
@@ -418,6 +427,9 @@ pub struct LogEntryEvent {
     pub text: Option<String>,
     pub timestamp: u64,
     pub source: LogSource,
+    /// What a `console` call was given; an uncaught error has none.
+    #[serde(default)]
+    pub args: Vec<LoggedValue>,
     #[serde(default)]
     pub stack_trace: Option<StackTrace>,
 }

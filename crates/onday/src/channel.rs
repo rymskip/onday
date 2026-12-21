@@ -3,10 +3,11 @@
 //! reply may never come; every command races a watchdog and a budget instead.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use thirtyfour::WebDriver;
 use thirtyfour::bidi::{BiDi, BidiCommand};
 use thirtyfour::error::{WebDriverError, WebDriverErrorInner};
@@ -52,6 +53,48 @@ impl fmt::Display for BrowserGone {
 }
 
 impl std::error::Error for BrowserGone {}
+
+/// The browser left a command, or a whole search of the page, unanswered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unanswered {
+    budget: Duration,
+}
+
+impl fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the browser did not answer within {:?}", self.budget)
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+pub(crate) fn is_unanswered(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Unanswered>().is_some()
+}
+
+/// Await `work`, giving up with [`Unanswered`] once `budget` runs out. The work is
+/// kept on the heap: these nest, and an unoptimized build would hold every layer
+/// on the stack.
+pub(crate) fn answered<Answer, Failure: Into<anyhow::Error>>(
+    budget: Duration,
+    work: impl Future<Output = std::result::Result<Answer, Failure>>,
+) -> impl Future<Output = Result<Answer>> {
+    let work = Box::pin(work);
+    async move {
+        match tokio::time::timeout(budget, work).await {
+            Ok(answer) => answer.map_err(Into::into),
+            Err(_) => Err(Unanswered { budget }.into()),
+        }
+    }
+}
+
+/// Await a Classic command within the budget a BiDi command has. The driver's own
+/// limit is minutes long.
+pub(crate) fn classic<Answer, Failure: Into<anyhow::Error>>(
+    command: impl Future<Output = std::result::Result<Answer, Failure>>,
+) -> impl Future<Output = Result<Answer>> {
+    answered(DEFAULT_TIMEOUT, command)
+}
 
 /// Probes a session's browser over WebDriver Classic and remembers when it is gone.
 pub(crate) struct Liveness {
@@ -191,7 +234,7 @@ impl BidiChannel {
             }
             () = tokio::time::sleep(budget) => {
                 tracing::warn!("{} got no answer within {budget:?}", C::METHOD);
-                Err(anyhow!("the browser did not answer within {budget:?}")).context(C::METHOD)
+                Err(Unanswered { budget }).context(C::METHOD)
             }
         }
     }
