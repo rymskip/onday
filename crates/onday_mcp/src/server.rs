@@ -279,7 +279,7 @@ impl OndayServer {
         tracing::info!("launched {settings} over {}", browser.protocol());
         let mut running = Running {
             browser,
-            tabs: Tabs::new(context, context_options),
+            tabs: Tabs::new(context, context_options, page.clone()),
             console_seen: 0,
             network_seen: 0,
             streamed: HashSet::new(),
@@ -612,8 +612,8 @@ impl OndayServer {
                     }
                     for (position, tab) in running.tabs.list().await?.iter().enumerate() {
                         let url = tab.page.url().await.unwrap_or_else(|error| format!("({error:#})"));
-                        let current = tab.at == running.tabs.current;
-                        writeln!(out, "{}", line(current, position, &tab.at, &url)).context("format")?;
+                        let current = running.tabs.is_current(tab);
+                        writeln!(out, "{}", line(current, position, tab.container.as_deref(), &url)).context("format")?;
                         for pattern in tab.page.routes() {
                             writeln!(out, "    route {pattern}").context("format")?;
                         }
@@ -1274,8 +1274,13 @@ impl OndayServer {
                     .url()
                     .await
                     .unwrap_or_else(|error| format!("({error:#})"));
-                let current = tab.at == running.tabs.current;
-                writeln!(out, "{}", line(current, position, &tab.at, &url)).context("format")?;
+                let current = running.tabs.is_current(tab);
+                writeln!(
+                    out,
+                    "{}",
+                    line(current, position, tab.container.as_deref(), &url)
+                )
+                .context("format")?;
             }
             Ok(out)
         }

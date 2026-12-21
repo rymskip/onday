@@ -60,6 +60,13 @@ const THROWING: &str = "<!doctype html><title>Throwing</title>\
 const LEAVING: &str = "<!doctype html><title>Leaving</title>\
     <script>fetch('/slow').then(() => { location.href = '__ELSEWHERE__/plain' })</script>";
 
+/// Opens a tab that closes when it is told to.
+const OPENER: &str = "<!doctype html><title>Opener</title>\
+    <button id=open onclick=\"window.open('/popup')\">Open</button>";
+
+const POPUP: &str = "<!doctype html><title>Popup</title>\
+    <script>new BroadcastChannel('popup').onmessage = () => window.close()</script>";
+
 /// Serve the fixture pages; answers the server's origin.
 async fn serve() -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -127,6 +134,8 @@ async fn answer(mut stream: TcpStream, elsewhere: &str, socket: &str) -> Result<
     let (status, kind, body) = match path {
         "/plain" => ("200 OK", html, PLAIN.to_owned()),
         "/pointer" => ("200 OK", html, POINTER.to_owned()),
+        "/opener" => ("200 OK", html, OPENER.to_owned()),
+        "/popup" => ("200 OK", html, POPUP.to_owned()),
         "/still" => ("200 OK", html, STILL.to_owned()),
         "/late" => ("200 OK", html, LATE.to_owned()),
         "/pushed" => ("200 OK", html, PUSHED.replace("__SOCKET__", socket)),
@@ -539,4 +548,88 @@ async fn webkit_waits_until_settled() -> Result<()> {
 #[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
 async fn safari_waits_until_settled() -> Result<()> {
     waits_until_settled("safari", false).await
+}
+
+/// The tab listing, once `holds` is true of it.
+async fn tabs_when(server: &Server, holds: fn(&str) -> bool) -> Result<String> {
+    let started = Instant::now();
+    loop {
+        let list = serde_json::json!({ "action": "list" });
+        let listing = server.call("browser_tabs", list).await?.ok()?;
+        if holds(&listing) {
+            return Ok(listing);
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "the tabs stayed: {listing}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A tab the page closes moves the ones listed after it, and the current tab
+/// stays the one that was selected.
+async fn keep_the_tab(server: &Server, base: &str) -> Result<()> {
+    let opener = serde_json::json!({ "url": format!("{base}/opener") });
+    server.call("browser_navigate", opener).await?.ok()?;
+    let open = serde_json::json!({ "selector": "#open" });
+    server.call("browser_click", open).await?.ok()?;
+    tabs_when(server, |listing| listing.contains("/popup")).await?;
+    for path in ["/still", "/plain"] {
+        let tab = serde_json::json!({ "action": "new", "url": format!("{base}{path}") });
+        server.call("browser_tabs", tab).await?.ok()?;
+    }
+    let listing = tabs_when(server, |_| true).await?;
+    let still = listing
+        .lines()
+        .position(|tab| tab.ends_with("/still"))
+        .context("no tab on /still")?;
+    let select = serde_json::json!({ "action": "select", "index": still });
+    server.call("browser_tabs", select).await?.ok()?;
+
+    let close = serde_json::json!({ "function": "new BroadcastChannel('popup').postMessage('')" });
+    server.call("browser_evaluate", close).await?;
+    let listing = tabs_when(server, |listing| !listing.contains("/popup")).await?;
+    ensure!(
+        listing
+            .lines()
+            .any(|tab| tab.starts_with('*') && tab.ends_with("/still")),
+        "the current tab moved: {listing}"
+    );
+    let snapshot = server
+        .call("browser_snapshot", serde_json::json!({}))
+        .await?
+        .ok()?;
+    ensure!(
+        snapshot.contains("Order complete"),
+        "the tools moved to another tab: {snapshot}"
+    );
+    Ok(())
+}
+
+async fn keeps_its_tab(engine: &str) -> Result<()> {
+    let base = serve().await?;
+    let server = Server::start("tabs", engine).await?;
+    let outcome = keep_the_tab(&server, &base).await;
+    let stopped = server.stop().await;
+    outcome?;
+    stopped
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Chrome; run with --ignored"]
+async fn chromium_keeps_its_tab() -> Result<()> {
+    keeps_its_tab("chromium").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Firefox; run with --ignored"]
+async fn firefox_keeps_its_tab() -> Result<()> {
+    keeps_its_tab("firefox").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Safari with Allow Remote Automation on; run with --ignored"]
+async fn safari_keeps_its_tab() -> Result<()> {
+    keeps_its_tab("safari").await
 }

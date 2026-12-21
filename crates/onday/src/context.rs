@@ -326,10 +326,17 @@ impl BrowserContext {
         Ok(pages)
     }
 
-    /// The first open page, opening one if there is none.
+    /// The first open page, opening one if there is none. On Classic, which
+    /// lists windows in any order, the session's own window comes first.
     pub async fn page(&self) -> Result<Page> {
-        match self.pages().await?.into_iter().next() {
-            Some(page) => Ok(page),
+        let pages = self.pages().await?;
+        let own = PageTarget::Classic(self.inner.session.first_window.clone());
+        let first = pages
+            .iter()
+            .find(|page| page.inner.target == own)
+            .or_else(|| pages.first());
+        match first {
+            Some(page) => Ok(page.clone()),
             None => self.new_page().await,
         }
     }

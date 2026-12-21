@@ -30,6 +30,8 @@ pub(crate) struct Session {
     liveness: Arc<Liveness>,
     /// The Classic window commands currently target; held for a page operation.
     pub(crate) classic_window: tokio::sync::Mutex<Option<WindowHandle>>,
+    /// The window the driver opened the session on.
+    pub(crate) first_window: WindowHandle,
     endpoint: Endpoint,
     after_quit: AfterQuit,
 }
@@ -122,7 +124,8 @@ impl Session {
             hub,
             coverage,
             liveness,
-            classic_window: tokio::sync::Mutex::new(Some(window)),
+            classic_window: tokio::sync::Mutex::new(Some(window.clone())),
+            first_window: window,
             endpoint,
             after_quit,
         })
